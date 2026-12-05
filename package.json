@@ -1,0 +1,59 @@
+{
+  "name": "rsym-mcp",
+  "version": "0.1.0",
+  "description": "Model-independent progressive-disclosure MCP memory layer (rsym_context -> rsym_expand -> rsym_store) with canonical/symbolic separation, verbatim constraint retention, SHA-256 drift detection, and durable vs. volatile-RAM storage tiers.",
+  "type": "module",
+  "license": "MIT",
+  "author": "OmnisMutus",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/OmnisMutus/rsym-mcp.git"
+  },
+  "homepage": "https://github.com/OmnisMutus/rsym-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/OmnisMutus/rsym-mcp/issues"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "rsym-mcp": "./dist/server/cli.js",
+    "rsym-pack": "./dist/server/packCli.js"
+  },
+  "files": [
+    "dist",
+    "SPEC.md",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "tsx --test tests/*.test.ts",
+    "bench": "tsx benchmarks/run-bench.ts",
+    "pack": "tsx src/server/packCli.ts",
+    "start": "node dist/server/cli.js"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "token-reduction",
+    "progressive-disclosure",
+    "memory-layer",
+    "rag",
+    "sqlite-fts5",
+    "llm-memory"
+  ],
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "js-tiktoken": "^1.0.21",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3"
+  }
+}
