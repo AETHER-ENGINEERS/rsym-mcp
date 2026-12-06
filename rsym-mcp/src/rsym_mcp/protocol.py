@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from .brief import build_brief
 from .engine import RsymEngine
 from .types import (
     EVIDENCE_CLASSES,
@@ -99,6 +100,41 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "required": ["ref_id"],
         },
     },
+    {
+        "name": "rsym_ingest",
+        "description": (
+            "Read a local file or folder on the server side and store it as hash-verified records "
+            "(one per file, long files split at headings), then return its brief. Use this BEFORE "
+            "reading a large document yourself: the server reads it, you read the brief. Re-running "
+            "skips unchanged files."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "minLength": 1, "description": "Absolute path to a file or folder."},
+                "project": {"type": "string", "description": "Project label (default: folder or file name)."},
+                "evidence": {"type": "string", "enum": list(EVIDENCE_CLASSES), "default": "source"},
+                "prune": {"type": "boolean", "default": False, "description": "Delete records for files that no longer exist."},
+                "brief_max_tokens": {"type": "integer", "minimum": 0, "maximum": 12000, "default": 1500},
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "rsym_index",
+        "description": (
+            "Return the brief for a project or file: every record's card (or one line per record if "
+            "that exceeds max_tokens). Read this instead of the raw document, then rsym_expand only what you need."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "source_prefix": {"type": "string", "description": "e.g. 'myproj:docs/spec.md' for one file."},
+                "max_tokens": {"type": "integer", "minimum": 100, "maximum": 12000, "default": 2000},
+            },
+        },
+    },
 ]
 
 
@@ -146,6 +182,39 @@ def dispatch_tool_call(engine: RsymEngine, tool_name: str, args: dict[str, Any])
         return {
             "content": [{"type": "text", "text": f"{res.context_payload}\n\n# RSYM_META\n{json.dumps(meta, indent=2)}"}]
         }
+
+    if tool_name == "rsym_index":
+        text = build_brief(
+            engine,
+            project=str(args["project"]) if args.get("project") else None,
+            source_prefix=str(args["source_prefix"]) if args.get("source_prefix") else None,
+            max_tokens=int(args.get("max_tokens") or 2000),
+        )
+        return {"content": [{"type": "text", "text": text}]}
+
+    if tool_name == "rsym_ingest":
+        if not getattr(engine, "allow_path_ingest", True):
+            return {"isError": True, "content": [{"type": "text", "text": "rsym_ingest is disabled on this transport (set RSYM_HTTP_ALLOW_INGEST=1 to enable over HTTP)."}]}
+        from .ingest import format_report, ingest_path  # local import: ingest depends on engine
+
+        try:
+            report = ingest_path(
+                engine,
+                str(args.get("path", "")),
+                project=str(args["project"]) if args.get("project") else None,
+                evidence=str(args.get("evidence") or "source"),
+                prune=bool(args.get("prune")),
+                storage=engine.primary_storage,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
+        text = format_report(report)
+        budget = int(args.get("brief_max_tokens", 1500) or 0)
+        if budget > 0:
+            single = report.records and len({r.rel_path for r in report.records}) == 1
+            prefix = report.records[0].source_id.split("#", 1)[0] if single else None
+            text += "\n\n" + build_brief(engine, project=report.project, source_prefix=prefix, max_tokens=budget)
+        return {"content": [{"type": "text", "text": text}]}
 
     if tool_name == "rsym_expand":
         res = engine.expand(str(args.get("ref_id", "")))

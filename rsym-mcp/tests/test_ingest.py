@@ -22,6 +22,7 @@ from rsym_mcp import (  # noqa: E402
     dispatch_tool_call,
     ingest_path,
 )
+from rsym_mcp.brief import build_brief  # noqa: E402
 from rsym_mcp.ingest import split_sections  # noqa: E402
 from rsym_mcp.ingest_cli import main as ingest_main  # noqa: E402
 
@@ -265,3 +266,41 @@ class TestIngestCli(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestBriefTools(unittest.TestCase):
+    def test_ingest_tool_returns_brief_and_index_lists_sections(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rsym-brief-") as tmp:
+            root = Path(tmp)
+            doc = _write(root / "docs", "spec.md", "# Spec\n\n## Rules\nThe relay must never\ndecrypt the body mid-hop.\n\n## Wire\nThe header is 96 bytes: magic; version; flags\n")
+            storage = SqliteStorageAdapter(str(root / "m.sqlite"))
+            engine = RsymEngine(storage=storage)
+            try:
+                out = dispatch_tool_call(engine, "rsym_ingest", {"path": str(doc), "project": "net"})
+                text = out["content"][0]["text"]
+                self.assertNotIn("isError", out)
+                self.assertIn("# RSYM_BRIEF", text)
+                # Wrapped constraint is kept whole.
+                self.assertIn("The relay must never decrypt the body mid-hop.", text)
+
+                idx = dispatch_tool_call(engine, "rsym_index", {"project": "net"})["content"][0]["text"]
+                self.assertIn("SOURCE: net:spec.md", idx)
+
+                tiny = build_brief(engine, project="net", max_tokens=20)
+                self.assertIn("one line per record", tiny)
+
+                empty = dispatch_tool_call(engine, "rsym_index", {"project": "nothing"})["content"][0]["text"]
+                self.assertIn("No records found", empty)
+
+                engine.allow_path_ingest = False
+                blocked = dispatch_tool_call(engine, "rsym_ingest", {"path": str(doc)})
+                self.assertTrue(blocked.get("isError"))
+            finally:
+                storage.close()
+
+    def test_markdown_parts_carry_section_titles(self) -> None:
+        from rsym_mcp.ingest import plan_parts
+
+        parts = plan_parts(LONG_DOC, "long.md", 1500)
+        self.assertGreater(len(parts), 1)
+        self.assertTrue(all(p.section.startswith("Section") for p in parts))

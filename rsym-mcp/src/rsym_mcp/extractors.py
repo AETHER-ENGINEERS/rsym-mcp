@@ -8,7 +8,11 @@ import re
 import urllib.request
 
 from .hashing import scrub_pii
+from .prose import MAX_CANDIDATE_CHARS, observation_score, shorten, statements
 from .types import ExtractedSummary, RsymStoreInput
+
+# Store inputs with this domain are treated as source code: line-based extraction, no rejoining.
+CODE_DOMAIN = "code"
 
 _EXPLICIT_CONSTRAINT_PREFIX = re.compile(
     r"^(?:[A-Z][A-Z0-9_-]*\s+){0,2}(?:CONSTRAINT|INVARIANT|EPISTEMIC BOUNDARY|BOUNDARY|WARNING|CAVEAT|SAFETY RULE|POLICY)\s*:\s*(.+)$",
@@ -47,8 +51,19 @@ def _dedupe_verbatim(items: list[str], max_items: int) -> list[str]:
     return out
 
 
-def extract_constraints_from_canonical(cleaned_canonical_text: str, max_items: int = 6) -> list[str]:
-    """Deterministically extract verbatim constraint lines from PII-scrubbed canonical text."""
+def _is_constraint(text: str) -> bool:
+    return bool(_STRONG_CONSTRAINT_REGEX.search(text)) and not _QUANTUM_NOT_GATE_REGEX.search(text)
+
+
+def extract_constraints_from_canonical(
+    cleaned_canonical_text: str, max_items: int = 6, *, prose: bool = True
+) -> list[str]:
+    """Deterministically extract constraints from PII-scrubbed canonical text.
+
+    Explicit `CONSTRAINT:` / `INVARIANT:` lines are always taken line by line. Inferred
+    constraints ("never", "must not", ...) come from whole statements in prose (wrapped
+    lines rejoined, lead-ins carrying their list), or from single lines in code.
+    """
     explicit: list[str] = []
     inferred: list[str] = []
 
@@ -61,15 +76,41 @@ def extract_constraints_from_canonical(cleaned_canonical_text: str, max_items: i
         if m and len(m.group(1).strip()) >= 8:
             explicit.append(m.group(1).strip())
             continue
-
-        if (
-            len(clean_bullet) <= 280
-            and _STRONG_CONSTRAINT_REGEX.search(clean_bullet)
-            and not _QUANTUM_NOT_GATE_REGEX.search(clean_bullet)
-        ):
+        if not prose and len(clean_bullet) <= 280 and _is_constraint(clean_bullet):
             inferred.append(clean_bullet)
 
+    if prose:
+        for st in statements(cleaned_canonical_text):
+            if _EXPLICIT_CONSTRAINT_PREFIX.match(st.text):
+                continue
+            if len(st.text) <= MAX_CANDIDATE_CHARS and _is_constraint(st.text):
+                inferred.append(st.text)
+
     return _dedupe_verbatim(explicit + inferred, max_items)
+
+
+def extract_observations(text: str, exclude: list[str], max_items: int = 3) -> list[str]:
+    """Pick the best-scoring whole statements (kept in document order) that are not constraints."""
+    taken = {e.lower() for e in exclude}
+    scored: list[tuple[int, int, str]] = []
+    seen: set[str] = set()
+    for idx, st in enumerate(statements(text)):
+        line = shorten(st.text, 200)
+        key = re.sub(r"[^a-z0-9 ]", "", line.lower())[:64]
+        # Constraint-like statements live only under CONSTRAINT, never as observations.
+        if len(line) < 18 or key in seen or st.text.lower() in taken or _is_constraint(st.text):
+            continue
+        seen.add(key)
+        scored.append((observation_score(st.text), idx, line))
+    best: list[tuple[int, int, str]] = []
+    for cand in sorted(scored, key=lambda t: (-t[0], t[1])):
+        low = cand[2].lower().rstrip(".")
+        if any(low in b[2].lower() or b[2].lower().rstrip(".") in low for b in best):
+            continue  # same statement already taken (e.g. inside a lead-in)
+        best.append(cand)
+        if len(best) >= max_items:
+            break
+    return [line for _score, _idx, line in sorted(best, key=lambda t: t[1])]
 
 
 def extract_open_tasks_from_canonical(cleaned_canonical_text: str, max_items: int = 4) -> list[str]:
@@ -90,17 +131,20 @@ class DeterministicExtractor:
 
     @property
     def name(self) -> str:
-        return "deterministic-v2"
+        return "deterministic-v3"
 
     def extract(self, inp: RsymStoreInput, cleaned_canonical_text: str) -> ExtractedSummary:
+        prose = (inp.domain or "").lower() != CODE_DOMAIN
+        caller_constraints = [scrub_pii(c.strip())[0] for c in (inp.constraints or []) if c.strip()]
+        derived_constraints = extract_constraints_from_canonical(cleaned_canonical_text, prose=prose)
+        constraints = _dedupe_verbatim(caller_constraints + derived_constraints, 8)
+
         if inp.observations:
             observations = [scrub_pii(o.strip())[0] for o in inp.observations if o.strip()]
+        elif prose:
+            observations = extract_observations(cleaned_canonical_text, exclude=constraints)
         else:
             observations = self._extract_signal_lines(cleaned_canonical_text)
-
-        caller_constraints = [scrub_pii(c.strip())[0] for c in (inp.constraints or []) if c.strip()]
-        derived_constraints = extract_constraints_from_canonical(cleaned_canonical_text)
-        constraints = _dedupe_verbatim(caller_constraints + derived_constraints, 8)
 
         caller_tasks = [scrub_pii(t.strip())[0] for t in (inp.open_tasks or []) if t.strip()]
         derived_tasks = extract_open_tasks_from_canonical(cleaned_canonical_text)
@@ -117,7 +161,7 @@ class DeterministicExtractor:
         candidates: list[str] = []
         for raw in text.splitlines():
             clean = _COMMENT_OR_BULLET_PREFIX.sub("", raw.strip()).strip()
-            if len(clean) < 16 or _EXPLICIT_CONSTRAINT_PREFIX.match(clean):
+            if len(clean) < 16 or _EXPLICIT_CONSTRAINT_PREFIX.match(clean) or clean.startswith("=== FILE:"):
                 continue
             candidates.append(clean)
 
