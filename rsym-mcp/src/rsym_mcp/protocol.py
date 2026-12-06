@@ -137,10 +137,54 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "project": {"type": "string"},
                 "source_prefix": {"type": "string", "description": "e.g. 'myproj:docs/spec.md' for one file."},
                 "max_tokens": {"type": "integer", "minimum": 100, "maximum": 12000, "default": 2000},
+                "format": {
+                    "type": "string",
+                    "enum": ["text", "json"],
+                    "default": "text",
+                    "description": "'json' returns one object per card (for app panels) instead of the brief text.",
+                },
             },
         },
     },
+    {
+        "name": "rsym_projects",
+        "description": "List the projects in RSYM memory with record and file counts, so you know what has a brief.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
 ]
+
+
+def _project_summaries(engine: RsymEngine) -> list[dict[str, Any]]:
+    stats: dict[str, dict[str, Any]] = {}
+    for can, _sym, validation in engine.index():
+        row = stats.setdefault(
+            can.project,
+            {"project": can.project, "records": 0, "files": set(), "rawTokens": 0, "notVerified": 0, "updatedAt": ""},
+        )
+        row["records"] += 1
+        row["files"].add(can.source_id.split("#", 1)[0])
+        row["rawTokens"] += len(can.canonical_text) // 4
+        row["notVerified"] += 0 if validation.status == "VERIFIED" else 1
+        row["updatedAt"] = max(row["updatedAt"], can.updated_at_iso)
+    return [{**row, "files": len(row["files"])} for _, row in sorted(stats.items())]
+
+
+def _index_cards(engine: RsymEngine, project: str | None, source_prefix: str | None) -> list[dict[str, Any]]:
+    return [
+        {
+            "symbolId": sym.symbol_id,
+            "sourceId": can.source_id,
+            "project": can.project,
+            "file": can.metadata.get("FILE", can.source_id.split(":", 1)[-1].split("#", 1)[0]),
+            "section": can.metadata.get("SECTION", ""),
+            "evidence": can.metadata.get("EVIDENCE"),
+            "status": validation.status,
+            "observations": list(sym.observations),
+            "constraints": list(sym.constraints),
+            "rawTokens": len(can.canonical_text) // 4,
+        }
+        for can, sym, validation in engine.index(project=project, source_prefix=source_prefix)
+    ]
 
 
 def _opt_str_list(value: Any) -> list[str] | None:
@@ -150,7 +194,7 @@ def _opt_str_list(value: Any) -> list[str] | None:
 
 
 def dispatch_tool_call(engine: RsymEngine, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
-    """Execute one of the 5 RSYM MCP tools and return an MCP tool result dict."""
+    """Execute one of the RSYM MCP tools and return an MCP tool result dict."""
     if tool_name == "rsym_context":
         query = args.get("query", "")
         if not isinstance(query, str) or not query.strip():
@@ -188,13 +232,17 @@ def dispatch_tool_call(engine: RsymEngine, tool_name: str, args: dict[str, Any])
             "content": [{"type": "text", "text": f"{res.context_payload}\n\n# RSYM_META\n{json.dumps(meta, indent=2)}"}]
         }
 
+    if tool_name == "rsym_projects":
+        projects = _project_summaries(engine)
+        return {"content": [{"type": "text", "text": json.dumps(projects, indent=2)}], "structuredContent": {"projects": projects}}
+
     if tool_name == "rsym_index":
-        text = build_brief(
-            engine,
-            project=str(args["project"]) if args.get("project") else None,
-            source_prefix=str(args["source_prefix"]) if args.get("source_prefix") else None,
-            max_tokens=int(args.get("max_tokens") or 2000),
-        )
+        project = str(args["project"]) if args.get("project") else None
+        source_prefix = str(args["source_prefix"]) if args.get("source_prefix") else None
+        if args.get("format") == "json":
+            cards = _index_cards(engine, project, source_prefix)
+            return {"content": [{"type": "text", "text": json.dumps(cards, ensure_ascii=False)}], "structuredContent": {"cards": cards}}
+        text = build_brief(engine, project=project, source_prefix=source_prefix, max_tokens=int(args.get("max_tokens") or 2000))
         return {"content": [{"type": "text", "text": text}]}
 
     if tool_name == "rsym_ingest":

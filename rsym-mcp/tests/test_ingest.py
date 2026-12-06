@@ -289,6 +289,14 @@ class TestBriefTools(unittest.TestCase):
                 tiny = build_brief(engine, project="net", max_tokens=20)
                 self.assertIn("one line per record", tiny)
 
+                cards = dispatch_tool_call(engine, "rsym_index", {"project": "net", "format": "json"})["structuredContent"]["cards"]
+                self.assertTrue(cards and all(c["status"] == "VERIFIED" for c in cards))
+                self.assertTrue(any("Spec" in c["section"] for c in cards))
+                self.assertEqual(json.loads(dispatch_tool_call(engine, "rsym_index", {"project": "net", "format": "json"})["content"][0]["text"]), cards)
+
+                projects = dispatch_tool_call(engine, "rsym_projects", {})["structuredContent"]["projects"]
+                self.assertEqual([(p["project"], p["records"], p["files"]) for p in projects], [("NET", len(cards), 1)])
+
                 empty = dispatch_tool_call(engine, "rsym_index", {"project": "nothing"})["content"][0]["text"]
                 self.assertIn("No records found", empty)
 
