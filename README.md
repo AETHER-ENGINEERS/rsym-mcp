@@ -1,56 +1,56 @@
-# `rsym-mcp`
+# rsym-mcp
 
-**A model-independent progressive-disclosure memory layer (`rsym_context` → `rsym_expand` → `rsym_store`) for MCP-compatible LLMs.**
+**A model-independent progressive-disclosure memory layer for MCP-compatible LLMs.**
 
-`rsym-mcp` is **not** another chatbot or agent framework. It sits between any external LLM (Claude, ChatGPT Business/Enterprise/Responses API, Cursor, or local Ollama/VOID.NET agents) and your stored records so the LLM reasons over compact, verifiable symbolic cards first and pulls full canonical evidence only when needed.
+`rsym-mcp` separates authoritative canonical records from compact symbolic context. It provides on-demand canonical recovery, SHA-256 drift detection, constraint-preserving retrieval, PII scrubbing, and durable or volatile-RAM storage.
 
-```text
-External LLM (Claude / ChatGPT / Cursor / Ollama)
-        │  MCP (stdio or Streamable HTTP)
-        ▼
-   rsym-mcp server
-   ├── rsym_context  (compact symbolic cards + SHA-256 drift check)
-   ├── rsym_expand   (on-demand verbatim canonical recovery)
-   └── rsym_store    (PII scrub + durable/volatile tier enforcement)
-        │
-        ├── Durable Canonical + Symbolic Store (SQLite WAL + FTS5)
-        └── Volatile RAM Store (strictly in-memory for biometric/ephemeral data)
-```
+## Capabilities
 
----
+- Canonical and symbolic memory separation
+- Progressive context retrieval
+- Verbatim canonical expansion
+- Canonical updates without silent symbolic overwrite
+- Explicit symbolic re-indexing
+- SHA-256 drift detection
+- PII scrubbing
+- SQLite WAL and FTS5 durable storage
+- In-memory volatile storage
+- Stdio MCP transport
+- Loopback-only Streamable HTTP transport
+- Bearer authentication and request body limits
+- SQLite integrity and FTS5 recovery checks
+- Reproducible benchmark and 20-turn demonstration
 
-## Why Two-Layer Memory?
+## MCP Tools
 
-Ordinary summarization silently loses evidence and drops caveats. Standard RAG chunks often retrieve a finding while leaving behind the warning two paragraphs away.
+| Tool | Purpose |
+|---|---|
+| `rsym_context` | Retrieve compact symbolic context within a token budget |
+| `rsym_expand` | Recover the authoritative canonical record |
+| `rsym_store` | Store canonical text and derive a symbolic card |
+| `rsym_update_canonical` | Update canonical text while marking the symbolic card stale |
+| `rsym_reindex` | Re-derive and verify the symbolic card |
 
-`rsym-mcp` separates:
-- **Canonical Memory**: verbatim original records, provenance IDs, and SHA-256 digests.
-- **Symbolic Memory**: concise, **plain structured English** cards linked back to canonical records—preserving explicit `CONSTRAINT:` lines verbatim (e.g., `electrical activity != proof of awareness`).
+## Requirements
 
----
+- Node.js 22.5 or later
+- SQLite support through Node's built-in `node:sqlite`
 
-## Honest Engineering Risks (and How `rsym-mcp` Addresses Them)
+No native C++ build is required.
 
-| Production Risk | How `rsym-mcp` Mitigates It |
-| :--- | :--- |
-| **1. The Two-Hop Tax** — Calling `rsym_expand` every turn adds tool latency and erodes savings. | Cards target ~180–280 tokens so 70–85% of turns finish in 1 hop. Optional `auto_expand_if_under_tokens` returns canonical text in 1 hop when a single small record matches. Benchmarks explicitly track `expand_rate`. |
-| **2. Write-Time Extraction & Drift** — Turning raw 50k-token chats into clean summaries is hard, and summaries drift from edited records. | `rsym_store` is schema-first (deterministic zero-LLM extraction by default, plus an optional swappable `OllamaExtractor`). Every read verifies `sha256(canonical_text)` and flags `STALE_DRIFT` immediately on mismatch. |
-| **3. BPE Tokenization & Persistence Reality** — Invented shorthand fragments in BPE tokenizers, and sensitive telemetry should never hit disk. | Uses plain structured English (`PROJECT:`, `CONSTRAINT:`) benchmarked with `js-tiktoken` (`o200k_base`). Enforces a hard `durable` (SQLite FTS5) vs. `volatile` (zeroable RAM) tier boundary—`SqliteStorageAdapter` rejects `biometric`/`volatile` writes. |
-
----
-
-## Quick Start (Requires Node 22.5+ — Zero Native C++ Build)
+## Installation
 
 ```bash
-git clone https://github.com/<your-org>/rsym-mcp.git
+git clone https://github.com/OmnisMutus/rsym-mcp.git
 cd rsym-mcp
 npm install
 npm run build
 npm test
-npm run bench
 ```
 
-### Connect to Claude Desktop / Cursor (`mcpServers`)
+## Claude Desktop or Cursor
+
+Add `rsym-mcp` as a stdio MCP server:
 
 ```json
 {
@@ -69,29 +69,164 @@ npm run bench
 }
 ```
 
-For strictly zero-persistence sessions (no SQLite file written):
+Run strictly in-memory:
+
 ```bash
 node dist/server/cli.js --storage ram
 ```
 
-For optional local LLM write-time extraction on unstructured transcripts (via Ollama):
+Enable optional local Ollama extraction:
+
 ```bash
-RSYM_EXTRACTOR_MODEL=qwen2.5:7b node dist/server/cli.js --extractor ollama
+RSYM_EXTRACTOR_MODEL=qwen2.5:7b \
+RSYM_OLLAMA_HOST=http://127.0.0.1:11434 \
+node dist/server/cli.js --extractor ollama
 ```
 
----
+## Streamable HTTP
 
-## Reproducible Benchmark (`npm run bench`)
+The HTTP server binds to `127.0.0.1` by default:
 
-Tested on David H. Wolpert (2025), *"What computer science has to say about the simulation hypothesis"* (*J. Phys. Complex.* 6, 045010 — **37 pages, 33,983 words, 45,277 BPE tokens**):
+```bash
+npm run start:http
+```
 
-- **Top-1 retrieval accuracy**: `5 / 5` (`100%`)
-- **Constraint retention**: `100%` across all 5 queries (`0%` under opaque shorthand anti-pattern)
-- **5-turn session (naive full PDF every turn)**: `226,385` tokens
-- **5-turn session (`rsym_context` + 40% `rsym_expand` rate)**: **`~1,800–2,000` tokens (`>99.1%` reduction)**
+It exposes:
 
----
+- `POST /mcp` — JSON-RPC MCP transport
+- `GET /health` — server and storage integrity status
 
-## Protocol Specification & Contributions
+For bearer authentication:
 
-See [`SPEC.md`](./SPEC.md) for the language-independent 3-tool contract (compatible with TypeScript, Rust, or Python servers). Licensed under [MIT](./LICENSE).
+```bash
+RSYM_HTTP_TOKEN='replace-with-a-long-random-secret' \
+npm run start:http
+```
+
+Send authenticated requests with:
+
+```text
+Authorization: Bearer replace-with-a-long-random-secret
+```
+
+The default request-size limit is 1 MiB.
+
+## Storage Tiers
+
+### Durable
+
+SQLite records use:
+
+- WAL journaling
+- FTS5 full-text search
+- Canonical/symbolic foreign-key linkage
+- Schema migration
+- Integrity checking
+- FTS5 rebuild recovery
+
+### Volatile
+
+Sensitive or ephemeral records may be routed to RAM-only storage.
+
+By default, these domains are automatically classified as volatile:
+
+- `biometric`
+- `keystroke`
+- `pointer`
+- `ephemeral`
+
+Sensitive records must not be placed in SQLite storage.
+
+## PII Handling
+
+Before storage, `rsym-mcp` scrubs configured PII patterns from:
+
+- Canonical text
+- Titles
+- Metadata
+- Observations
+- Constraints
+- Open tasks
+
+PII scrubbing is pattern-based and should not be treated as a substitute for a formal privacy system or organizational data-loss-prevention controls.
+
+## Canonical Drift and Re-indexing
+
+A canonical record can be updated without rewriting its symbolic card:
+
+```text
+rsym_update_canonical
+  -> updates canonical text
+  -> computes a new SHA-256 digest
+  -> marks the symbolic card STALE_DRIFT
+```
+
+The symbolic card remains stale until explicitly re-indexed:
+
+```text
+rsym_reindex
+  -> re-derives observations and constraints
+  -> updates verifiedCanonicalSha256
+  -> validates the symbolic card
+  -> clears STALE_DRIFT
+```
+
+## Verification and Evaluation
+
+Run tests:
+
+```bash
+npm test
+```
+
+Run the four-corpus benchmark:
+
+```bash
+npm run bench
+```
+
+Run the reproducible 20-turn demo:
+
+```bash
+npm run demo
+```
+
+Export benchmark or demo audit data:
+
+```bash
+npx tsx benchmarks/run-bench.ts --out /tmp/rsym-bench-audit.json
+npx tsx demo/run-demo.ts --out /tmp/rsym-demo-audit.json
+```
+
+## Project Structure
+
+```text
+src/
+  core/       Engine, DSL, extraction, hashing, and types
+  server/     MCP stdio and HTTP servers
+  storage/    SQLite and volatile-RAM adapters
+benchmarks/   Reproducible evaluation corpora
+demo/         20-turn sample-repository demonstration
+tests/        Engine, hardening, HTTP, and lifecycle tests
+SPEC.md       Protocol specification
+```
+
+## Protocol Specification
+
+See [`SPEC.md`](./SPEC.md) for the storage contract, symbolic-card format, tool interfaces, and invariant requirements.
+
+## License
+
+MIT — see [`LICENSE`](./LICENSE).
+```
+
+The README should also be changed in these places:
+
+- Remove or clearly mark old benchmark figures that differ from v0.2 measurements.
+- Remove claims that the project implements Tauri/Rust VOID.NET components unless they are actually part of a separate repository.
+- State that HTTP is implemented in addition to stdio.
+- State that there are five tools, not three.
+- Add a warning that PII handling is regex/pattern-based.
+- Add `npm run demo` and `npm run start:http` only if those scripts exist in `package.json`.
+
+My recommendation: replace the current README rather than patching it, because the present README describes v0.1 in some sections while v0.2 has changed the MCP interface and transport.
