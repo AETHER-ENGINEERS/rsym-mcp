@@ -412,6 +412,9 @@ def ingest_path(
                 and existing.canonical.source_id == source_id
                 and existing.canonical.sha256 == _canonical_digest(canonical_text)
                 and existing.canonical.metadata.get("EVIDENCE") == evidence
+                and existing.canonical.metadata.get("SECTION", "") == part.section
+                and existing.symbolic is not None
+                and existing.symbolic.derived_by == engine.extractor_name
             ):
                 rec.action = "unchanged"
                 rec.symbol_id = existing.symbolic.symbol_id if existing.symbolic else None

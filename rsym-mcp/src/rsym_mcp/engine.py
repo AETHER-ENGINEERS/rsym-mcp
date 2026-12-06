@@ -120,6 +120,10 @@ class RsymEngine:
         self.allow_path_ingest = True
 
     @property
+    def extractor_name(self) -> str:
+        return self._extractor.name
+
+    @property
     def primary_storage(self) -> StorageAdapter:
         return self._primary_storage
 
