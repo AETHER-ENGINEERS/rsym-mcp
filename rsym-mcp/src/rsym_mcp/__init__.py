@@ -19,12 +19,14 @@ from .integrations import (
     get_gemini_tools,
     get_openai_tools,
 )
+from .ingest import IngestRecord, IngestReport, ingest_path
 from .packer import PackCluster, PackResult, pack_path
 from .protocol import TOOL_DEFINITIONS, dispatch_tool_call, handle_jsonrpc_message
 from .stdio_server import serve_stdio
 from .storage_ram import VolatileRamStorageAdapter
 from .storage_sqlite import SQLITE_SCHEMA_VERSION, SqliteStorageAdapter
 from .types import (
+    EVIDENCE_CLASSES,
     CanonicalRecord,
     ExtractedSummary,
     RsymContextRef,
@@ -50,6 +52,10 @@ __all__ = [
     "OllamaExtractor",
     "PackCluster",
     "PackResult",
+    "EVIDENCE_CLASSES",
+    "IngestRecord",
+    "IngestReport",
+    "ingest_path",
     "RsymContextRef",
     "RsymContextRequest",
     "RsymContextResult",

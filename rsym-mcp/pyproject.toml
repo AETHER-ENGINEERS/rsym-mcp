@@ -45,6 +45,7 @@ Issues = "https://github.com/OmnisMutus/rsym-mcp/issues"
 [project.scripts]
 rsym-mcp = "rsym_mcp.cli:main"
 rsym-pack = "rsym_mcp.pack_cli:main"
+rsym-ingest = "rsym_mcp.ingest_cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

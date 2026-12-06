@@ -12,6 +12,7 @@ from .dsl import (
 from .extractors import DeterministicExtractor
 from .hashing import scrub_pii, sha256_hex, tokenize_index_terms
 from .types import (
+    EVIDENCE_CLASSES,
     CanonicalRecord,
     ExtractedSummary,
     ExtractorAdapter,
@@ -124,6 +125,13 @@ class RsymEngine:
         raw_canonical = inp.canonical_text.strip()
         domain = (inp.domain.strip() or "general").lower()
 
+        evidence = (inp.evidence or "").strip().lower() or None
+        if evidence is not None and evidence not in EVIDENCE_CLASSES:
+            return RsymStoreResult(
+                ok=False,
+                error=f"evidence must be one of {', '.join(EVIDENCE_CLASSES)} (got {inp.evidence!r}).",
+            )
+
         if not title or not project or not source_id or len(raw_canonical) < 16:
             return RsymStoreResult(
                 ok=False,
@@ -180,6 +188,8 @@ class RsymEngine:
             pii_count += n
             if ck and cv:
                 metadata[ck] = cv
+        if evidence is not None:
+            metadata["EVIDENCE"] = evidence
 
         existing_sym = target_store.find_symbolic_by_ref(source_id)
         existing_can = (
@@ -516,6 +526,7 @@ class RsymEngine:
                     score=score,
                     auto_expanded=should_auto_expand,
                     validation=validation,
+                    evidence=can.metadata.get("EVIDENCE"),
                 )
             )
             running_tokens += block_tokens

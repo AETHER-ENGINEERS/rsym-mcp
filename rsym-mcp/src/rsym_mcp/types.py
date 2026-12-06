@@ -8,6 +8,18 @@ from typing import Literal, Protocol
 MemoryTier = Literal["durable", "volatile"]
 ValidationStatus = Literal["VERIFIED", "STALE_DRIFT", "CONSTRAINT_LOSS", "BROKEN_LINK"]
 
+# What kind of claim a record holds (separate from hash validation), so recall can tell a
+# decision apart from a measurement, a simulation, an open question, or plain source text.
+EvidenceClass = Literal["decided", "measured", "simulated", "unresolved", "needs_decision", "source"]
+EVIDENCE_CLASSES: tuple[str, ...] = (
+    "decided",
+    "measured",
+    "simulated",
+    "unresolved",
+    "needs_decision",
+    "source",
+)
+
 
 @dataclass
 class CanonicalRecord:
@@ -76,6 +88,7 @@ class RsymStoreInput:
     observations: list[str] | None = None
     constraints: list[str] | None = None
     open_tasks: list[str] | None = None
+    evidence: str | None = None
 
 
 @dataclass
@@ -149,6 +162,7 @@ class RsymContextRef:
     score: float
     auto_expanded: bool
     validation: ValidationReport
+    evidence: str | None = None
 
 
 @dataclass

@@ -7,6 +7,7 @@ from typing import Any
 
 from .engine import RsymEngine
 from .types import (
+    EVIDENCE_CLASSES,
     RsymContextRequest,
     RsymReindexInput,
     RsymStoreInput,
@@ -56,6 +57,15 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "observations": {"type": "array", "items": {"type": "string"}},
                 "constraints": {"type": "array", "items": {"type": "string"}},
                 "open_tasks": {"type": "array", "items": {"type": "string"}},
+                "evidence": {
+                    "type": "string",
+                    "enum": list(EVIDENCE_CLASSES),
+                    "description": (
+                        "What kind of claim this is: decided (a ruling), measured (real evidence), "
+                        "simulated, unresolved (open question), needs_decision (waiting on the owner), "
+                        "or source (verbatim source text). Shown on the card as EVIDENCE."
+                    ),
+                },
             },
             "required": ["title", "project", "source_id", "canonical_text"],
         },
@@ -128,6 +138,7 @@ def dispatch_tool_call(engine: RsymEngine, tool_name: str, args: dict[str, Any])
                     "tier": r.tier,
                     "autoExpanded": r.auto_expanded,
                     "status": r.validation.status,
+                    "evidence": r.evidence,
                 }
                 for r in res.symbol_refs
             ],
@@ -170,6 +181,7 @@ def dispatch_tool_call(engine: RsymEngine, tool_name: str, args: dict[str, Any])
                 observations=_opt_str_list(args.get("observations")),
                 constraints=_opt_str_list(args.get("constraints")),
                 open_tasks=_opt_str_list(args.get("open_tasks")),
+                evidence=str(args["evidence"]) if args.get("evidence") else None,
             )
         )
         if not res.ok or res.canonical is None or res.symbolic is None or res.validation is None:
@@ -187,6 +199,7 @@ def dispatch_tool_call(engine: RsymEngine, tool_name: str, args: dict[str, Any])
                             "tier": res.stored_in_tier,
                             "sha256": res.canonical.sha256,
                             "validation": res.validation.status,
+                            "evidence": res.canonical.metadata.get("EVIDENCE"),
                             "constraintsCount": len(res.canonical.constraints),
                             "piiRedactions": res.pii_redactions,
                         },
