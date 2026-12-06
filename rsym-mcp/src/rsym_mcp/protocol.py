@@ -1,0 +1,342 @@
+"""Shared MCP JSON-RPC 2.0 5-tool dispatcher used by both stdio and Streamable HTTP transports."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from .engine import RsymEngine
+from .types import (
+    EVIDENCE_CLASSES,
+    RsymContextRequest,
+    RsymReindexInput,
+    RsymStoreInput,
+    RsymUpdateCanonicalInput,
+)
+
+SERVER_NAME = "rsym-mcp"
+SERVER_VERSION = "0.2.0"
+MCP_PROTOCOL_VERSION = "2025-03-26"
+
+TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "name": "rsym_context",
+        "description": "Retrieve compact, hash-verified symbolic context relevant to a query instead of stuffing full documents into the prompt.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "minLength": 1},
+                "max_tokens": {"type": "integer", "minimum": 60, "maximum": 4000, "default": 400},
+                "include_constraints": {"type": "boolean", "default": True},
+                "auto_expand_if_under_tokens": {"type": "integer", "minimum": 0, "maximum": 2000, "default": 0},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "rsym_expand",
+        "description": "Recover full verbatim canonical evidence, provenance metadata, and live SHA-256 verification for a symbol_id, canonical_id, or source_id.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"ref_id": {"type": "string", "minLength": 1}},
+            "required": ["ref_id"],
+        },
+    },
+    {
+        "name": "rsym_store",
+        "description": "Store a canonical record (with PII redaction and durable/volatile tier enforcement) and derive its validated symbolic card.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "minLength": 1},
+                "project": {"type": "string", "minLength": 1},
+                "source_id": {"type": "string", "minLength": 1},
+                "domain": {"type": "string"},
+                "tier": {"type": "string", "enum": ["durable", "volatile"]},
+                "canonical_text": {"type": "string", "minLength": 16},
+                "observations": {"type": "array", "items": {"type": "string"}},
+                "constraints": {"type": "array", "items": {"type": "string"}},
+                "open_tasks": {"type": "array", "items": {"type": "string"}},
+                "evidence": {
+                    "type": "string",
+                    "enum": list(EVIDENCE_CLASSES),
+                    "description": (
+                        "What kind of claim this is: decided (a ruling), measured (real evidence), "
+                        "simulated, unresolved (open question), needs_decision (waiting on the owner), "
+                        "or source (verbatim source text). Shown on the card as EVIDENCE."
+                    ),
+                },
+            },
+            "required": ["title", "project", "source_id", "canonical_text"],
+        },
+    },
+    {
+        "name": "rsym_update_canonical",
+        "description": "Update canonical text in place without silently rewriting its symbolic card, marking the record STALE_DRIFT until explicit rsym_reindex.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ref_id": {"type": "string", "minLength": 1},
+                "canonical_text": {"type": "string", "minLength": 16},
+                "title": {"type": "string"},
+                "constraints": {"type": "array", "items": {"type": "string"}},
+                "open_tasks": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["ref_id", "canonical_text"],
+        },
+    },
+    {
+        "name": "rsym_reindex",
+        "description": "Explicitly re-derive and re-verify a symbolic card from its authoritative canonical record, clearing STALE_DRIFT.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ref_id": {"type": "string", "minLength": 1},
+                "observations": {"type": "array", "items": {"type": "string"}},
+                "constraints": {"type": "array", "items": {"type": "string"}},
+                "open_tasks": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["ref_id"],
+        },
+    },
+]
+
+
+def _opt_str_list(value: Any) -> list[str] | None:
+    if not isinstance(value, list):
+        return None
+    return [str(v) for v in value]
+
+
+def dispatch_tool_call(engine: RsymEngine, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Execute one of the 5 RSYM MCP tools and return an MCP tool result dict."""
+    if tool_name == "rsym_context":
+        query = args.get("query", "")
+        if not isinstance(query, str) or not query.strip():
+            return {"isError": True, "content": [{"type": "text", "text": "rsym_context requires a non-empty query string."}]}
+        res = engine.context(
+            RsymContextRequest(
+                query=query,
+                max_tokens=int(args.get("max_tokens", 400)),
+                include_constraints=bool(args.get("include_constraints", True)),
+                auto_expand_if_under_tokens=int(args.get("auto_expand_if_under_tokens", 0)),
+            )
+        )
+        meta = {
+            "matchedCount": res.matched_count,
+            "totalRecords": res.total_records,
+            "symbolicTokens": res.symbolic_tokens.tokens,
+            "canonicalTokens": res.canonical_tokens.tokens,
+            "reductionPct": res.reduction_pct,
+            "constraintRetentionPct": res.constraint_retention_pct,
+            "staleDriftCount": res.stale_drift_count,
+            "autoExpandedCount": res.auto_expanded_count,
+            "symbolRefs": [
+                {
+                    "symbolId": r.symbol_id,
+                    "sourceId": r.source_id,
+                    "tier": r.tier,
+                    "autoExpanded": r.auto_expanded,
+                    "status": r.validation.status,
+                    "evidence": r.evidence,
+                }
+                for r in res.symbol_refs
+            ],
+        }
+        return {
+            "content": [{"type": "text", "text": f"{res.context_payload}\n\n# RSYM_META\n{json.dumps(meta, indent=2)}"}]
+        }
+
+    if tool_name == "rsym_expand":
+        res = engine.expand(str(args.get("ref_id", "")))
+        if not res.ok or res.canonical is None or res.symbolic is None or res.validation is None or res.expanded_tokens is None:
+            return {"isError": True, "content": [{"type": "text", "text": res.error or "Expand failed."}]}
+        text = "\n".join(
+            [
+                f"CANONICAL_ID: {res.canonical.id}",
+                f"SYMBOL_ID: {res.symbolic.symbol_id}",
+                f"SOURCE: {res.canonical.source_id}",
+                f"TIER: {res.canonical.tier}",
+                f"SHA256: {res.canonical.sha256}",
+                f"VALIDATION: {res.validation.status} ({res.validation.notes})",
+                f"EXPANDED_TOKENS: {res.expanded_tokens.tokens}",
+                "",
+                "--- CANONICAL EVIDENCE ---",
+                res.canonical.canonical_text,
+            ]
+        )
+        return {"content": [{"type": "text", "text": text}]}
+
+    if tool_name == "rsym_store":
+        tier_raw = args.get("tier")
+        tier = tier_raw if tier_raw in ("durable", "volatile") else None
+        res = engine.store(
+            RsymStoreInput(
+                title=str(args.get("title", "")),
+                project=str(args.get("project", "")),
+                source_id=str(args.get("source_id", "")),
+                domain=str(args.get("domain", "general")),
+                tier=tier,
+                canonical_text=str(args.get("canonical_text", "")),
+                observations=_opt_str_list(args.get("observations")),
+                constraints=_opt_str_list(args.get("constraints")),
+                open_tasks=_opt_str_list(args.get("open_tasks")),
+                evidence=str(args["evidence"]) if args.get("evidence") else None,
+            )
+        )
+        if not res.ok or res.canonical is None or res.symbolic is None or res.validation is None:
+            return {"isError": True, "content": [{"type": "text", "text": res.error or "Store failed."}]}
+        return {
+            "content": [
+                {
+                    "type": "text",
+                    "text": json.dumps(
+                        {
+                            "status": "stored",
+                            "canonicalId": res.canonical.id,
+                            "symbolId": res.symbolic.symbol_id,
+                            "sourceId": res.canonical.source_id,
+                            "tier": res.stored_in_tier,
+                            "sha256": res.canonical.sha256,
+                            "validation": res.validation.status,
+                            "evidence": res.canonical.metadata.get("EVIDENCE"),
+                            "constraintsCount": len(res.canonical.constraints),
+                            "piiRedactions": res.pii_redactions,
+                        },
+                        indent=2,
+                    ),
+                }
+            ]
+        }
+
+    if tool_name == "rsym_update_canonical":
+        res = engine.update_canonical(
+            RsymUpdateCanonicalInput(
+                ref_id=str(args.get("ref_id", "")),
+                canonical_text=str(args.get("canonical_text", "")),
+                title=args.get("title") if isinstance(args.get("title"), str) else None,
+                constraints=_opt_str_list(args.get("constraints")),
+                open_tasks=_opt_str_list(args.get("open_tasks")),
+            )
+        )
+        if not res.ok or res.canonical is None or res.symbolic is None or res.validation is None:
+            return {"isError": True, "content": [{"type": "text", "text": res.error or "Update failed."}]}
+        return {
+            "content": [
+                {
+                    "type": "text",
+                    "text": json.dumps(
+                        {
+                            "status": "updated_stale" if res.marked_stale else "updated_unchanged",
+                            "canonicalId": res.canonical.id,
+                            "symbolId": res.symbolic.symbol_id,
+                            "sha256": res.canonical.sha256,
+                            "validation": res.validation.status,
+                            "markedStale": res.marked_stale,
+                            "piiRedactions": res.pii_redactions,
+                        },
+                        indent=2,
+                    ),
+                }
+            ]
+        }
+
+    if tool_name == "rsym_reindex":
+        res = engine.reindex(
+            RsymReindexInput(
+                ref_id=str(args.get("ref_id", "")),
+                observations=_opt_str_list(args.get("observations")),
+                constraints=_opt_str_list(args.get("constraints")),
+                open_tasks=_opt_str_list(args.get("open_tasks")),
+            )
+        )
+        if not res.ok or res.canonical is None or res.symbolic is None or res.validation is None:
+            return {"isError": True, "content": [{"type": "text", "text": res.error or "Reindex failed."}]}
+        return {
+            "content": [
+                {
+                    "type": "text",
+                    "text": json.dumps(
+                        {
+                            "status": "reindexed",
+                            "canonicalId": res.canonical.id,
+                            "symbolId": res.symbolic.symbol_id,
+                            "previousSha256": res.previous_sha256,
+                            "newSha256": res.new_sha256,
+                            "validation": res.validation.status,
+                        },
+                        indent=2,
+                    ),
+                }
+            ]
+        }
+
+    return {"isError": True, "content": [{"type": "text", "text": f'Unknown MCP tool "{tool_name}".'}]}
+
+
+def handle_jsonrpc_message(engine: RsymEngine, rpc: dict[str, Any]) -> tuple[int, dict[str, Any] | None]:
+    """
+    Process a single JSON-RPC 2.0 MCP message.
+    Returns (http_status_code, response_dict_or_None_for_notifications).
+    """
+    if rpc.get("jsonrpc") != "2.0" or not isinstance(rpc.get("method"), str):
+        return (
+            400,
+            {
+                "jsonrpc": "2.0",
+                "id": rpc.get("id"),
+                "error": {"code": -32600, "message": "Invalid JSON-RPC 2.0 request"},
+            },
+        )
+
+    method = rpc["method"]
+    req_id = rpc.get("id")
+
+    if method == "notifications/initialized":
+        return (202, None)
+
+    if method == "initialize":
+        return (
+            200,
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
+                },
+            },
+        )
+
+    if method == "ping":
+        return (200, {"jsonrpc": "2.0", "id": req_id, "result": {}})
+
+    if method == "tools/list":
+        return (200, {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOL_DEFINITIONS}})
+
+    if method == "tools/call":
+        params = rpc.get("params") if isinstance(rpc.get("params"), dict) else {}
+        tool_name = params.get("name", "") if isinstance(params.get("name"), str) else ""
+        tool_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        try:
+            result = dispatch_tool_call(engine, tool_name, tool_args)
+            return (200, {"jsonrpc": "2.0", "id": req_id, "result": result})
+        except Exception as exc:
+            return (
+                500,
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32603, "message": str(exc)},
+                },
+            )
+
+    return (
+        404,
+        {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": f"Method not found: {method}"},
+        },
+    )

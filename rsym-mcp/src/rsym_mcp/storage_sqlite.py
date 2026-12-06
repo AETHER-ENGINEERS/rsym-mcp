@@ -1,0 +1,522 @@
+"""Hardened durable SQLite WAL + FTS5 storage adapter built on Python's stdlib sqlite3."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from typing import Callable, Literal, TypeVar
+
+from .hashing import tokenize_index_terms
+from .types import CanonicalRecord, StorageIntegrityReport, SymbolicRecord
+
+SQLITE_SCHEMA_VERSION = 2
+_T = TypeVar("_T")
+
+
+class SqliteStorageAdapter:
+    """
+    Crash-safe durable SQLite + FTS5 storage adapter (Python stdlib sqlite3, zero C builds).
+
+    Invariants:
+      - allows_volatile = False: refuses tier='volatile' writes so sensitive/biometric records never touch disk.
+      - WAL journaling, synchronous=NORMAL, busy_timeout, foreign_keys=ON.
+      - Explicit BEGIN IMMEDIATE ... COMMIT / ROLLBACK transactions protected by a thread lock.
+      - Explicit ON CONFLICT(...) DO UPDATE upserts (never INSERT OR REPLACE on FK parent tables).
+      - Versioned schema migrations (v1 -> v2), check_integrity(), and atomic recover_fts_index().
+    """
+
+    def __init__(self, db_path: str, busy_timeout_ms: int = 5000) -> None:
+        timeout_ms = max(500, min(30_000, int(busy_timeout_ms)))
+        self._lock = threading.RLock()
+        self._closed = False
+        # isolation_level=None puts sqlite3 in explicit transaction control mode
+        self._conn = sqlite3.connect(
+            db_path,
+            timeout=timeout_ms / 1000.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode = WAL;")
+        self._conn.execute("PRAGMA synchronous = NORMAL;")
+        self._conn.execute(f"PRAGMA busy_timeout = {timeout_ms};")
+        self._conn.execute("PRAGMA foreign_keys = ON;")
+        self._migrate_schema()
+
+    @property
+    def kind(self) -> Literal["sqlite", "volatile_ram"]:
+        return "sqlite"
+
+    @property
+    def allows_durable(self) -> bool:
+        return True
+
+    @property
+    def allows_volatile(self) -> bool:
+        return False
+
+    def _run_in_tx(self, fn: Callable[[], _T]) -> _T:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                res = fn()
+                self._conn.execute("COMMIT;")
+                return res
+            except Exception:
+                try:
+                    self._conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
+
+    def _get_meta(self, key: str) -> str | None:
+        row = self._conn.execute("SELECT value FROM rsym_meta WHERE key = ?", (key,)).fetchone()
+        return str(row["value"]) if row is not None else None
+
+    def _set_meta(self, key: str, value: str) -> None:
+        self._conn.execute(
+            """INSERT INTO rsym_meta (key, value) VALUES (?, ?)
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+            (key, value),
+        )
+
+    def _migrate_schema(self) -> None:
+        def _tx() -> None:
+            self._conn.execute(
+                """CREATE TABLE IF NOT EXISTS rsym_meta (
+                     key TEXT PRIMARY KEY,
+                     value TEXT NOT NULL
+                   )"""
+            )
+            self._conn.execute(
+                """CREATE TABLE IF NOT EXISTS canonical_records (
+                     id TEXT PRIMARY KEY,
+                     source_id TEXT NOT NULL UNIQUE,
+                     title TEXT NOT NULL,
+                     project TEXT NOT NULL,
+                     domain TEXT NOT NULL,
+                     tier TEXT NOT NULL CHECK (tier = 'durable'),
+                     created_at_iso TEXT NOT NULL,
+                     updated_at_iso TEXT NOT NULL,
+                     canonical_text TEXT NOT NULL,
+                     metadata_json TEXT NOT NULL,
+                     constraints_json TEXT NOT NULL,
+                     open_tasks_json TEXT NOT NULL,
+                     sha256 TEXT NOT NULL
+                   )"""
+            )
+            self._conn.execute(
+                """CREATE TABLE IF NOT EXISTS symbolic_records (
+                     symbol_id TEXT PRIMARY KEY,
+                     canonical_id TEXT NOT NULL REFERENCES canonical_records(id) ON DELETE CASCADE,
+                     source_id TEXT NOT NULL,
+                     project TEXT NOT NULL,
+                     tier TEXT NOT NULL CHECK (tier = 'durable'),
+                     header_fields_json TEXT NOT NULL,
+                     observations_json TEXT NOT NULL,
+                     constraints_json TEXT NOT NULL,
+                     open_tasks_json TEXT NOT NULL,
+                     rendered_block TEXT NOT NULL,
+                     verified_canonical_sha256 TEXT NOT NULL,
+                     index_terms_json TEXT NOT NULL,
+                     derived_by TEXT NOT NULL
+                   )"""
+            )
+            self._conn.execute(
+                """CREATE VIRTUAL TABLE IF NOT EXISTS symbolic_fts USING fts5(
+                     symbol_id UNINDEXED,
+                     project,
+                     source_id,
+                     title,
+                     rendered_block,
+                     index_terms
+                   )"""
+            )
+            current_version = int(self._get_meta("schema_version") or "1")
+            if current_version < 2:
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_canonical_source_lower ON canonical_records(lower(source_id))"
+                )
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_symbolic_canonical_id ON symbolic_records(canonical_id)"
+                )
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_symbolic_source_lower ON symbolic_records(lower(source_id))"
+                )
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_symbolic_symbol_lower ON symbolic_records(lower(symbol_id))"
+                )
+                self._set_meta("schema_version", str(SQLITE_SCHEMA_VERSION))
+
+            if self._get_meta("next_seq") is None:
+                self._set_meta("next_seq", "0")
+
+        self._run_in_tx(_tx)
+
+    def get_schema_version(self) -> int:
+        with self._lock:
+            return int(self._get_meta("schema_version") or "1")
+
+    def next_sequence(self) -> int:
+        def _tx() -> int:
+            nxt = int(self._get_meta("next_seq") or "0") + 1
+            self._set_meta("next_seq", str(nxt))
+            return nxt
+
+        return self._run_in_tx(_tx)
+
+    def save_pair(self, canonical: CanonicalRecord, symbolic: SymbolicRecord) -> None:
+        if canonical.tier != "durable" or symbolic.tier != "durable":
+            raise PermissionError(
+                f'SqliteStorageAdapter refused volatile record "{canonical.source_id}". '
+                "Route volatile/biometric records to VolatileRamStorageAdapter."
+            )
+        if symbolic.canonical_id != canonical.id:
+            raise ValueError(
+                f'Link integrity violation: symbolic.canonical_id ("{symbolic.canonical_id}") != canonical.id ("{canonical.id}").'
+            )
+
+        def _tx() -> None:
+            existing = self._conn.execute(
+                "SELECT id FROM canonical_records WHERE source_id = ?", (canonical.source_id,)
+            ).fetchone()
+            if existing is not None and existing["id"] != canonical.id:
+                old_syms = self._conn.execute(
+                    "SELECT symbol_id FROM symbolic_records WHERE canonical_id = ?",
+                    (existing["id"],),
+                ).fetchall()
+                for s in old_syms:
+                    self._conn.execute("DELETE FROM symbolic_fts WHERE symbol_id = ?", (s["symbol_id"],))
+                self._conn.execute("DELETE FROM canonical_records WHERE id = ?", (existing["id"],))
+
+            self._conn.execute(
+                """INSERT INTO canonical_records (
+                     id, source_id, title, project, domain, tier, created_at_iso, updated_at_iso,
+                     canonical_text, metadata_json, constraints_json, open_tasks_json, sha256
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET
+                     source_id = excluded.source_id,
+                     title = excluded.title,
+                     project = excluded.project,
+                     domain = excluded.domain,
+                     tier = excluded.tier,
+                     updated_at_iso = excluded.updated_at_iso,
+                     canonical_text = excluded.canonical_text,
+                     metadata_json = excluded.metadata_json,
+                     constraints_json = excluded.constraints_json,
+                     open_tasks_json = excluded.open_tasks_json,
+                     sha256 = excluded.sha256""",
+                (
+                    canonical.id,
+                    canonical.source_id,
+                    canonical.title,
+                    canonical.project,
+                    canonical.domain,
+                    canonical.tier,
+                    canonical.created_at_iso,
+                    canonical.updated_at_iso,
+                    canonical.canonical_text,
+                    json.dumps(canonical.metadata),
+                    json.dumps(canonical.constraints),
+                    json.dumps(canonical.open_tasks),
+                    canonical.sha256,
+                ),
+            )
+
+            self._conn.execute(
+                """INSERT INTO symbolic_records (
+                     symbol_id, canonical_id, source_id, project, tier,
+                     header_fields_json, observations_json, constraints_json, open_tasks_json,
+                     rendered_block, verified_canonical_sha256, index_terms_json, derived_by
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(symbol_id) DO UPDATE SET
+                     canonical_id = excluded.canonical_id,
+                     source_id = excluded.source_id,
+                     project = excluded.project,
+                     tier = excluded.tier,
+                     header_fields_json = excluded.header_fields_json,
+                     observations_json = excluded.observations_json,
+                     constraints_json = excluded.constraints_json,
+                     open_tasks_json = excluded.open_tasks_json,
+                     rendered_block = excluded.rendered_block,
+                     verified_canonical_sha256 = excluded.verified_canonical_sha256,
+                     index_terms_json = excluded.index_terms_json,
+                     derived_by = excluded.derived_by""",
+                (
+                    symbolic.symbol_id,
+                    symbolic.canonical_id,
+                    symbolic.source_id,
+                    symbolic.project,
+                    symbolic.tier,
+                    json.dumps(symbolic.header_fields),
+                    json.dumps(symbolic.observations),
+                    json.dumps(symbolic.constraints),
+                    json.dumps(symbolic.open_tasks),
+                    symbolic.rendered_block,
+                    symbolic.verified_canonical_sha256,
+                    json.dumps(symbolic.index_terms),
+                    symbolic.derived_by,
+                ),
+            )
+
+            self._conn.execute("DELETE FROM symbolic_fts WHERE symbol_id = ?", (symbolic.symbol_id,))
+            self._conn.execute(
+                """INSERT INTO symbolic_fts (symbol_id, project, source_id, title, rendered_block, index_terms)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    symbolic.symbol_id,
+                    symbolic.project,
+                    symbolic.source_id,
+                    canonical.title,
+                    symbolic.rendered_block,
+                    " ".join(symbolic.index_terms),
+                ),
+            )
+
+        self._run_in_tx(_tx)
+
+    def update_canonical_record(self, canonical: CanonicalRecord) -> None:
+        """Atomically update canonical text/digest WITHOUT touching symbolic card (marks STALE_DRIFT)."""
+        if canonical.tier != "durable":
+            raise PermissionError(f'SqliteStorageAdapter refused volatile update for "{canonical.source_id}".')
+
+        def _tx() -> None:
+            cur = self._conn.execute(
+                """UPDATE canonical_records
+                   SET title = ?,
+                       updated_at_iso = ?,
+                       canonical_text = ?,
+                       metadata_json = ?,
+                       constraints_json = ?,
+                       open_tasks_json = ?,
+                       sha256 = ?
+                   WHERE id = ?""",
+                (
+                    canonical.title,
+                    canonical.updated_at_iso,
+                    canonical.canonical_text,
+                    json.dumps(canonical.metadata),
+                    json.dumps(canonical.constraints),
+                    json.dumps(canonical.open_tasks),
+                    canonical.sha256,
+                    canonical.id,
+                ),
+            )
+            if cur.rowcount == 0:
+                raise KeyError(f'Canonical record "{canonical.id}" not found in SQLite.')
+
+        self._run_in_tx(_tx)
+
+    def delete_by_canonical_id(self, canonical_id: str) -> bool:
+        def _tx() -> bool:
+            syms = self._conn.execute(
+                "SELECT symbol_id FROM symbolic_records WHERE canonical_id = ?", (canonical_id,)
+            ).fetchall()
+            for s in syms:
+                self._conn.execute("DELETE FROM symbolic_fts WHERE symbol_id = ?", (s["symbol_id"],))
+            cur = self._conn.execute("DELETE FROM canonical_records WHERE id = ?", (canonical_id,))
+            return cur.rowcount > 0
+
+        return self._run_in_tx(_tx)
+
+    def list_canonical(self) -> list[CanonicalRecord]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM canonical_records ORDER BY created_at_iso ASC"
+            ).fetchall()
+            return [self._row_to_canonical(r) for r in rows]
+
+    def list_symbolic(self) -> list[SymbolicRecord]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM symbolic_records").fetchall()
+            return [self._row_to_symbolic(r) for r in rows]
+
+    def get_canonical_by_id(self, record_id: str) -> CanonicalRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM canonical_records WHERE id = ?", (record_id,)
+            ).fetchone()
+            return self._row_to_canonical(row) if row is not None else None
+
+    def find_symbolic_by_ref(self, ref_id: str) -> SymbolicRecord | None:
+        lower = ref_id.lower()
+        with self._lock:
+            row = self._conn.execute(
+                """SELECT * FROM symbolic_records
+                   WHERE lower(symbol_id) = ? OR lower(source_id) = ? OR lower(canonical_id) = ?
+                   LIMIT 1""",
+                (lower, lower, lower),
+            ).fetchone()
+            return self._row_to_symbolic(row) if row is not None else None
+
+    def search_symbolic(self, query: str, limit: int = 24) -> list[tuple[SymbolicRecord, float]]:
+        terms = tokenize_index_terms(query)
+        if not terms:
+            return [(sym, 1.0) for sym in self.list_symbolic()[:limit]]
+
+        lower_query = query.lower()
+        fts_query = " OR ".join(f'"{t.replace(chr(34), "")}"*' for t in terms)
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT s.*, (-bm25(symbolic_fts, 0.0, 4.0, 4.0, 3.0, 2.0, 1.0)) AS rank_score
+                   FROM symbolic_fts
+                   JOIN symbolic_records s ON s.symbol_id = symbolic_fts.symbol_id
+                   WHERE symbolic_fts MATCH ?
+                   ORDER BY rank_score DESC
+                   LIMIT ?""",
+                (fts_query, max(limit, 32)),
+            ).fetchall()
+
+        scored: list[tuple[SymbolicRecord, float]] = []
+        for r in rows:
+            sym = self._row_to_symbolic(r)
+            score = max(0.1, float(r["rank_score"] or 1.0))
+            src_lower = sym.source_id.lower()
+            sym_lower = sym.symbol_id.lower()
+            if (len(src_lower) >= 4 and src_lower in lower_query) or (
+                len(sym_lower) >= 4 and sym_lower in lower_query
+            ):
+                score += 25.0
+            scored.append((sym, score))
+
+        scored.sort(key=lambda pair: pair[1], reverse=True)
+        return scored[:limit]
+
+    def check_integrity(self) -> StorageIntegrityReport:
+        with self._lock:
+            issues: list[str] = []
+            row = self._conn.execute("PRAGMA integrity_check;").fetchone()
+            sqlite_integrity = str(row[0]) if row is not None else "unknown"
+            if sqlite_integrity != "ok":
+                issues.append(f"PRAGMA integrity_check reported: {sqlite_integrity}")
+
+            fk_violations = self._conn.execute("PRAGMA foreign_key_check;").fetchall()
+            if fk_violations:
+                issues.append(f"Foreign key check found {len(fk_violations)} violation(s).")
+
+            canonical_count = int(self._conn.execute("SELECT COUNT(*) FROM canonical_records").fetchone()[0])
+            symbolic_count = int(self._conn.execute("SELECT COUNT(*) FROM symbolic_records").fetchone()[0])
+            fts_count = int(self._conn.execute("SELECT COUNT(*) FROM symbolic_fts").fetchone()[0])
+            orphan_count = int(
+                self._conn.execute(
+                    """SELECT COUNT(*)
+                       FROM symbolic_records s
+                       LEFT JOIN canonical_records c ON c.id = s.canonical_id
+                       WHERE c.id IS NULL"""
+                ).fetchone()[0]
+            )
+            if orphan_count > 0:
+                issues.append(f"Found {orphan_count} orphan symbolic record(s).")
+            if fts_count != symbolic_count:
+                issues.append(
+                    f"FTS5 index desync: symbolic_fts has {fts_count} row(s), expected {symbolic_count}. Run recover_fts_index()."
+                )
+
+            stale_count = int(
+                self._conn.execute(
+                    """SELECT COUNT(*)
+                       FROM symbolic_records s
+                       JOIN canonical_records c ON c.id = s.canonical_id
+                       WHERE s.verified_canonical_sha256 != c.sha256"""
+                ).fetchone()[0]
+            )
+            return StorageIntegrityReport(
+                ok=len(issues) == 0,
+                kind="sqlite",
+                schema_version=self.get_schema_version(),
+                sqlite_integrity=sqlite_integrity,
+                canonical_count=canonical_count,
+                symbolic_count=symbolic_count,
+                fts_count=fts_count,
+                orphan_symbolic_count=orphan_count,
+                stale_drift_count=stale_count,
+                issues=issues,
+            )
+
+    def recover_fts_index(self) -> int:
+        """Atomically rebuild FTS5 index from authoritative symbolic_records + canonical_records."""
+
+        def _tx() -> int:
+            self._conn.execute("DELETE FROM symbolic_fts;")
+            rows = self._conn.execute(
+                """SELECT s.symbol_id, s.project, s.source_id, c.title, s.rendered_block, s.index_terms_json
+                   FROM symbolic_records s
+                   JOIN canonical_records c ON c.id = s.canonical_id"""
+            ).fetchall()
+            for r in rows:
+                terms = json.loads(r["index_terms_json"])
+                self._conn.execute(
+                    """INSERT INTO symbolic_fts (symbol_id, project, source_id, title, rendered_block, index_terms)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (
+                        r["symbol_id"],
+                        r["project"],
+                        r["source_id"],
+                        r["title"],
+                        r["rendered_block"],
+                        " ".join(terms),
+                    ),
+                )
+            return len(rows)
+
+        return self._run_in_tx(_tx)
+
+    def mutate_canonical_text_for_drift_test(self, canonical_id: str, new_text: str) -> None:
+        """Test helper simulating raw out-of-band tampering without updating sha256."""
+        self._run_in_tx(
+            lambda: self._conn.execute(
+                "UPDATE canonical_records SET canonical_text = ? WHERE id = ?",
+                (new_text, canonical_id),
+            )
+        )
+
+    def corrupt_fts_for_recovery_test(self) -> None:
+        """Test helper wiping FTS5 rows to verify check_integrity() + recover_fts_index()."""
+        self._run_in_tx(lambda: self._conn.execute("DELETE FROM symbolic_fts;"))
+
+    def purge_volatile(self) -> None:
+        # Volatile records are never stored in SQLite by design.
+        return
+
+    def close(self) -> None:
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                self._conn.close()
+
+    @staticmethod
+    def _row_to_canonical(r: sqlite3.Row) -> CanonicalRecord:
+        return CanonicalRecord(
+            id=str(r["id"]),
+            source_id=str(r["source_id"]),
+            title=str(r["title"]),
+            project=str(r["project"]),
+            domain=str(r["domain"]),
+            tier="durable",
+            created_at_iso=str(r["created_at_iso"]),
+            updated_at_iso=str(r["updated_at_iso"]),
+            canonical_text=str(r["canonical_text"]),
+            metadata=json.loads(r["metadata_json"]),
+            constraints=json.loads(r["constraints_json"]),
+            open_tasks=json.loads(r["open_tasks_json"]),
+            sha256=str(r["sha256"]),
+        )
+
+    @staticmethod
+    def _row_to_symbolic(r: sqlite3.Row) -> SymbolicRecord:
+        return SymbolicRecord(
+            symbol_id=str(r["symbol_id"]),
+            canonical_id=str(r["canonical_id"]),
+            source_id=str(r["source_id"]),
+            project=str(r["project"]),
+            tier="durable",
+            header_fields=json.loads(r["header_fields_json"]),
+            observations=json.loads(r["observations_json"]),
+            constraints=json.loads(r["constraints_json"]),
+            open_tasks=json.loads(r["open_tasks_json"]),
+            rendered_block=str(r["rendered_block"]),
+            verified_canonical_sha256=str(r["verified_canonical_sha256"]),
+            index_terms=json.loads(r["index_terms_json"]),
+            derived_by=str(r["derived_by"]),
+        )

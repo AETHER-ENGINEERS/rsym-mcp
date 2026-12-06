@@ -1,0 +1,58 @@
+# rsym-mcp Protocol & Storage Specification (v0.2 — Pure Python)
+
+## 1. Core Architectural Invariants
+
+1. **Canonical / Symbolic Separation**:
+   - Every stored record consists of an immutable-until-explicit-update `CanonicalRecord` (source of truth) and a derived `SymbolicRecord` (compact, human-readable English index card).
+   - Symbolic cards NEVER use opaque sigils or proprietary encodings that fragment BPE tokenizers.
+2. **Verbatim Constraint Preservation**:
+   - `validate_symbolic_against_canonical()` rejects persistence (`CONSTRAINT_LOSS`) if any canonical constraint (after symmetric PII redaction) is missing verbatim from `symbolic.rendered_block`.
+   - When callers omit `constraints`, `DeterministicExtractor` automatically extracts explicit constraints (`CONSTRAINT:`, `SECURITY CONSTRAINT:`, `INVARIANT:`, `NEVER`, `MUST NOT`, `DO NOT`, etc.) while ignoring domain-specific false positives (e.g., quantum Pauli-X `NOT` / `CNOT` gates).
+3. **Cryptographic Drift Detection (`STALE_DRIFT`)**:
+   - Each `SymbolicRecord` binds `verified_canonical_sha256` to `sha256(canonical.canonical_text)`.
+   - `rsym_update_canonical` mutates `canonical_records` **without** modifying `symbolic_records`, guaranteeing that subsequent `rsym_context` and `rsym_expand` calls detect `STALE_DRIFT` until the caller invokes `rsym_reindex`.
+4. **Tier Isolation (Durable vs Volatile)**:
+   - `SqliteStorageAdapter` sets `allows_volatile = False` and enforces `CHECK (tier = 'durable')` at the SQLite schema level.
+   - Records with `tier="volatile"` or sensitive domains (`biometric`, `keystroke`, `pointer`, `ephemeral`) MUST route to `VolatileRamStorageAdapter` and can be wiped instantly via `purge_volatile_memory()`.
+5. **Symmetric PII Scrubbing**:
+   - Emails, phone numbers, SSNs, and API key patterns are scrubbed identically across canonical text, title, metadata, observations, constraints, and tasks before hashing or persistence.
+
+---
+
+## 2. SQLite Schema (`SQLITE_SCHEMA_VERSION = 2`)
+
+Powered by Python 3.10+ stdlib `sqlite3` with FTS5 (`isolation_level=None`, explicit `BEGIN IMMEDIATE ... COMMIT / ROLLBACK` protected by `threading.RLock()`):
+
+- Pragmas: `journal_mode = WAL`, `synchronous = NORMAL`, `foreign_keys = ON`, `busy_timeout = 5000` (clamped `500..30000`).
+- Tables:
+  - `rsym_meta(key PRIMARY KEY, value)` — stores `schema_version` (`2`) and monotonic `next_seq`.
+  - `canonical_records(id PRIMARY KEY, source_id UNIQUE, ..., tier CHECK (tier = 'durable'), sha256)`
+  - `symbolic_records(symbol_id PRIMARY KEY, canonical_id REFERENCES canonical_records(id) ON DELETE CASCADE, ..., verified_canonical_sha256)`
+  - `symbolic_fts USING fts5(symbol_id UNINDEXED, project, source_id, title, rendered_block, index_terms)`
+- Upserts: Strictly `INSERT ... ON CONFLICT(...) DO UPDATE` (never `INSERT OR REPLACE` on FK parent tables).
+- Self-healing: `check_integrity()` runs `PRAGMA integrity_check`, `PRAGMA foreign_key_check`, orphan checks, FTS5 row-count parity, and stale-drift counts; `recover_fts_index()` atomically rebuilds `symbolic_fts` from authoritative tables.
+
+---
+
+## 3. MCP JSON-RPC 2.0 Wire Contract
+
+Protocol version: `2025-03-26`. Shared dispatcher in `rsym_mcp/protocol.py` powers both transports:
+
+- **Methods**: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`.
+- **Tools**:
+  1. `rsym_context(query, max_tokens=400, include_constraints=True, auto_expand_if_under_tokens=0)`
+  2. `rsym_expand(ref_id)`
+  3. `rsym_store(title, project, source_id, canonical_text, domain="general", tier=None, observations=None, constraints=None, open_tasks=None)`
+  4. `rsym_update_canonical(ref_id, canonical_text, title=None, constraints=None, open_tasks=None)`
+  5. `rsym_reindex(ref_id, observations=None, constraints=None, open_tasks=None)`
+
+### Transports
+
+- **`stdio` (`rsym_mcp/stdio_server.py`)**: Newline-delimited JSON-RPC 2.0 over `stdin`/`stdout`. No non-JSON logging is written to `stdout`.
+- **`Streamable HTTP` (`rsym_mcp/http_server.py`)**:
+  - `GET /health` → `200` (`status: "ok"`) or `503` (`status: "degraded"`) with live `StorageIntegrityReport` list.
+  - `POST /mcp` → JSON-RPC 2.0 with `Mcp-Session-Id` header.
+  - Default bind address: `127.0.0.1:3847`.
+  - Optional Bearer token auth via `RSYM_HTTP_TOKEN` checked in constant time with `hmac.compare_digest` (`401` on failure).
+  - Request body limit: default `1 MiB` (`1_048_576` bytes), returning `413 Payload too large` (`-32013`).
+  - CORS headers emitted only when request `Origin` matches explicit `allowed_origins`.
