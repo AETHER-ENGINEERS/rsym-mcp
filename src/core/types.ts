@@ -177,6 +177,67 @@ export interface StorageAdapter {
   getCanonicalById(id: string): CanonicalRecord | null;
   findSymbolicByRef(refId: string): SymbolicRecord | null;
   searchSymbolic(query: string, limit?: number): Array<{ symbolic: SymbolicRecord; score: number }>;
+  /** Update canonical text/digest in place WITHOUT touching the symbolic card (surfaces STALE_DRIFT). */
+  updateCanonicalRecord(canonical: CanonicalRecord): void;
+  deleteByCanonicalId(canonicalId: string): boolean;
+  checkIntegrity(): StorageIntegrityReport;
   purgeVolatile(): void;
   close?(): void;
+}
+
+export interface RsymUpdateCanonicalInput {
+  /** symbolId, canonicalId, or sourceId of the record to mutate. */
+  refId: string;
+  canonicalText: string;
+  title?: string;
+  constraints?: string[];
+  openTasks?: string[];
+}
+
+export interface RsymUpdateCanonicalResult {
+  ok: true;
+  requestedRef: string;
+  canonical: CanonicalRecord;
+  /** The symbolic card is intentionally left untouched until an explicit `rsym_reindex`. */
+  symbolic: SymbolicRecord;
+  validation: ValidationReport;
+  piiRedactions: number;
+  /** True when the canonical digest no longer matches the symbolic card (STALE_DRIFT). */
+  markedStale: boolean;
+}
+
+export interface RsymReindexInput {
+  refId: string;
+  observations?: string[];
+  constraints?: string[];
+  openTasks?: string[];
+}
+
+export interface RsymReindexResult {
+  ok: true;
+  requestedRef: string;
+  canonical: CanonicalRecord;
+  symbolic: SymbolicRecord;
+  validation: ValidationReport;
+  previousSha256: string;
+  newSha256: string;
+}
+
+export interface RsymRefError {
+  ok: false;
+  requestedRef: string;
+  error: string;
+}
+
+export interface StorageIntegrityReport {
+  ok: boolean;
+  kind: 'sqlite' | 'volatile_ram';
+  schemaVersion: number;
+  sqliteIntegrity: string;
+  canonicalCount: number;
+  symbolicCount: number;
+  ftsCount: number;
+  orphanSymbolicCount: number;
+  staleDriftCount: number;
+  issues: string[];
 }

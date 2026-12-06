@@ -1,13 +1,78 @@
 import { scrubPii } from './hash.js';
 import type { ExtractedSummary, ExtractorAdapter, RsymStoreInput } from './types.js';
 
+const EXPLICIT_CONSTRAINT_PREFIX =
+  /^(?:[A-Z][A-Z0-9_-]*\s+){0,2}(?:CONSTRAINT|INVARIANT|EPISTEMIC BOUNDARY|BOUNDARY|WARNING|CAVEAT|SAFETY RULE|POLICY)\s*:\s*(.+)$/i;
+const STRONG_CONSTRAINT_REGEX =
+  /\b(?:never|must not|do not|cannot|forbid|prohibit|strictly|zero persistence)\b|(?:!=|<=|>=|\b(?:MUST|DO|SHALL|CAN)\s+NOT\b)/i;
+const QUANTUM_NOT_GATE_REGEX = /(?:controlled[-\s]*|\b)NOT\s*(?:gates?|,?\s*Hadamard)/i;
+const EXPLICIT_TASK_PREFIX = /^(?:OPEN[_\s-]?TASK|TODO|FIXME|NEXT[_\s-]?STEP|ACTION[_\s-]?ITEM)\s*:\s*(.+)$/i;
+const COMMENT_OR_BULLET_PREFIX = /^(?:\/\/+|\/\*+|\*+|#+|[-*•])\s*/;
+const SIGNAL_LINE_REGEX =
+  /(<->|->|correlat|lemma|theorem|shell\s*\d|drift|spike|variance|latency|channel|ch\d|null control|mtu|sla|sha-?256|root cause|decision|p95|throughput|timeout|incident|rollback|invariant)/i;
+
+function dedupeVerbatim(items: string[], maxItems: number): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of items) {
+    const clean = raw.replace(/\s+/g, ' ').trim();
+    if (clean.length < 8) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+/** Deterministically extracts verbatim constraint lines from PII-scrubbed canonical text. */
+export function extractConstraintsFromCanonical(cleanedCanonicalText: string, maxItems = 6): string[] {
+  const explicit: string[] = [];
+  const inferred: string[] = [];
+
+  for (const rawLine of cleanedCanonicalText.split(/\r?\n/)) {
+    const stripped = rawLine.trim();
+    if (stripped.length < 12) continue;
+    const cleanBullet = stripped.replace(COMMENT_OR_BULLET_PREFIX, '').trim();
+    const m = EXPLICIT_CONSTRAINT_PREFIX.exec(cleanBullet);
+    if (m && m[1].trim().length >= 8) {
+      explicit.push(m[1].trim());
+      continue;
+    }
+    if (
+      cleanBullet.length <= 280 &&
+      STRONG_CONSTRAINT_REGEX.test(cleanBullet) &&
+      !QUANTUM_NOT_GATE_REGEX.test(cleanBullet)
+    ) {
+      inferred.push(cleanBullet);
+    }
+  }
+
+  return dedupeVerbatim([...explicit, ...inferred], maxItems);
+}
+
+/** Deterministically extracts explicit TODO / OPEN_TASK lines. */
+export function extractOpenTasksFromCanonical(cleanedCanonicalText: string, maxItems = 4): string[] {
+  const tasks: string[] = [];
+  for (const rawLine of cleanedCanonicalText.split(/\r?\n/)) {
+    const cleanBullet = rawLine.trim().replace(COMMENT_OR_BULLET_PREFIX, '').trim();
+    if (cleanBullet.length < 10) continue;
+    const m = EXPLICIT_TASK_PREFIX.exec(cleanBullet);
+    if (m && m[1].trim().length >= 8) {
+      tasks.push(m[1].trim());
+    }
+  }
+  return dedupeVerbatim(tasks, maxItems);
+}
+
 /**
  * Default write-time extractor: schema-first & deterministic.
- * Zero LLM cost, zero hallucination, preserves caller-supplied observations,
- * constraints, and open tasks verbatim.
+ * Zero LLM cost, zero hallucination. Never trusts callers blindly: caller-supplied
+ * constraints and open tasks are merged with ones extracted verbatim from the canonical text.
  */
 export class DeterministicExtractor implements ExtractorAdapter {
-  readonly name = 'deterministic-v1';
+  readonly name = 'deterministic-v2';
 
   extract(input: RsymStoreInput, cleanedCanonicalText: string): ExtractedSummary {
     const observations =
@@ -15,13 +80,21 @@ export class DeterministicExtractor implements ExtractorAdapter {
         ? input.observations.map((o) => scrubPii(o.trim()).cleaned).filter(Boolean)
         : this.extractSignalLines(cleanedCanonicalText);
 
-    const constraints = (input.constraints ?? [])
+    const callerConstraints = (input.constraints ?? [])
       .map((c) => scrubPii(c.trim()).cleaned)
       .filter(Boolean);
+    const constraints = dedupeVerbatim(
+      [...callerConstraints, ...extractConstraintsFromCanonical(cleanedCanonicalText)],
+      8
+    );
 
-    const openTasks = (input.openTasks ?? [])
+    const callerTasks = (input.openTasks ?? [])
       .map((t) => scrubPii(t.trim()).cleaned)
       .filter(Boolean);
+    const openTasks = dedupeVerbatim(
+      [...callerTasks, ...extractOpenTasksFromCanonical(cleanedCanonicalText)],
+      5
+    );
 
     return {
       observations,
@@ -32,19 +105,16 @@ export class DeterministicExtractor implements ExtractorAdapter {
   }
 
   private extractSignalLines(text: string): string[] {
-    const lines = text
-      .split(/\r?\n/)
-      .map((l) => l.trim().replace(/^[-*•]\s*/, ''))
-      .filter((l) => l.length >= 12);
+    const candidates: string[] = [];
+    for (const raw of text.split(/\r?\n/)) {
+      const clean = raw.trim().replace(COMMENT_OR_BULLET_PREFIX, '').trim();
+      if (clean.length < 16 || EXPLICIT_CONSTRAINT_PREFIX.test(clean)) continue;
+      candidates.push(clean);
+    }
 
-    const signalLines = lines.filter((l) =>
-      /(<->|->|correlat|lemma|theorem|constraint|warning|shell\s*\d|drift|spike|variance|latency|channel|ch\d|null control)/i.test(
-        l
-      )
-    );
-
-    const chosen = (signalLines.length > 0 ? signalLines : lines).slice(0, 4);
-    return chosen.map((line) => (line.length > 130 ? line.slice(0, 127).trimEnd() + '...' : line));
+    const signal = candidates.filter((l) => SIGNAL_LINE_REGEX.test(l));
+    const chosen = (signal.length > 0 ? signal : candidates).slice(0, 4);
+    return chosen.map((line) => (line.length > 160 ? line.slice(0, 157).trimEnd() + '...' : line));
   }
 }
 
@@ -119,7 +189,15 @@ export class OllamaExtractor implements ExtractorAdapter {
       const extractedObs = toCleanStrings(parsed.observations);
       const callerConstraints = (input.constraints ?? []).map((c) => scrubPii(c.trim()).cleaned);
       const extractedConstraints = toCleanStrings(parsed.constraints);
-      const mergedConstraints = Array.from(new Set([...callerConstraints, ...extractedConstraints]));
+      // Deterministic verbatim constraints always survive, whatever the model returns.
+      const mergedConstraints = dedupeVerbatim(
+        [
+          ...callerConstraints,
+          ...extractConstraintsFromCanonical(cleanedCanonicalText),
+          ...extractedConstraints,
+        ],
+        8
+      );
 
       const callerTasks = (input.openTasks ?? []).map((t) => scrubPii(t.trim()).cleaned);
       const extractedTasks = toCleanStrings(parsed.openTasks);

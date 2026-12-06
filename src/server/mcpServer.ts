@@ -3,11 +3,13 @@ import { z } from 'zod';
 import type { RsymEngine } from '../core/engine.js';
 
 /**
- * Registers the three model-independent RSYM progressive-disclosure tools
+ * Registers the five model-independent RSYM progressive-disclosure tools
  * on a standard Model Context Protocol (MCP) server:
  *   1. rsym_context  (extract & compress task-relevant symbolic context)
  *   2. rsym_expand   (recover verbatim canonical record + SHA-256 verification)
  *   3. rsym_store    (persist canonical record + derive validated symbolic card)
+ *   4. rsym_update_canonical (mutate canonical text; card marked STALE_DRIFT)
+ *   5. rsym_reindex  (re-derive + re-verify the symbolic card, clearing STALE_DRIFT)
  */
 export function createRsymMcpServer(engine: RsymEngine): McpServer {
   const server = new McpServer({
@@ -190,6 +192,99 @@ export function createRsymMcpServer(engine: RsymEngine): McpServer {
                 sha256: res.canonical.sha256,
                 validation: res.validation.status,
                 piiRedactions: res.piiRedactions,
+              },
+              null,
+              2
+            ),
+          },
+        ],
+      };
+    }
+  );
+
+  server.registerTool(
+    'rsym_update_canonical',
+    {
+      title: 'RSYM Update Canonical (Marks STALE_DRIFT)',
+      description:
+        'Update canonical text in place without silently rewriting its symbolic card, marking the record STALE_DRIFT until explicit rsym_reindex.',
+      inputSchema: {
+        ref_id: z.string().min(1).describe('Symbol ID, Canonical ID, or Source ID to update.'),
+        canonical_text: z.string().min(16).describe('New full verbatim canonical text.'),
+        title: z.string().optional().describe('Optional new title.'),
+        constraints: z.array(z.string()).optional().describe('Optional replacement constraint list.'),
+        open_tasks: z.array(z.string()).optional().describe('Optional replacement open task list.'),
+      },
+    },
+    async (args) => {
+      const res = engine.updateCanonical({
+        refId: args.ref_id,
+        canonicalText: args.canonical_text,
+        title: args.title,
+        constraints: args.constraints,
+        openTasks: args.open_tasks,
+      });
+      if (!res.ok) {
+        return { isError: true, content: [{ type: 'text', text: res.error }] };
+      }
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(
+              {
+                status: res.markedStale ? 'updated_stale' : 'updated_unchanged',
+                canonicalId: res.canonical.id,
+                symbolId: res.symbolic.symbolId,
+                sha256: res.canonical.sha256,
+                validation: res.validation.status,
+                markedStale: res.markedStale,
+                piiRedactions: res.piiRedactions,
+              },
+              null,
+              2
+            ),
+          },
+        ],
+      };
+    }
+  );
+
+  server.registerTool(
+    'rsym_reindex',
+    {
+      title: 'RSYM Reindex (Clear STALE_DRIFT)',
+      description:
+        'Explicitly re-derive and re-verify a symbolic card from its authoritative canonical record, clearing STALE_DRIFT.',
+      inputSchema: {
+        ref_id: z.string().min(1).describe('Symbol ID, Canonical ID, or Source ID to reindex.'),
+        observations: z.array(z.string()).optional().describe('Optional pre-structured observations.'),
+        constraints: z.array(z.string()).optional().describe('Optional caller constraints to merge.'),
+        open_tasks: z.array(z.string()).optional().describe('Optional open tasks to merge.'),
+      },
+    },
+    async (args) => {
+      const res = await engine.reindex({
+        refId: args.ref_id,
+        observations: args.observations,
+        constraints: args.constraints,
+        openTasks: args.open_tasks,
+      });
+      if (!res.ok) {
+        return { isError: true, content: [{ type: 'text', text: res.error }] };
+      }
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(
+              {
+                status: 'reindexed',
+                canonicalId: res.canonical.id,
+                symbolId: res.symbolic.symbolId,
+                previousSha256: res.previousSha256,
+                newSha256: res.newSha256,
+                validation: res.validation.status,
               },
               null,
               2

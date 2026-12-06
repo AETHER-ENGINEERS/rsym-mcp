@@ -7,6 +7,7 @@ import { DeterministicExtractor } from './extractors.js';
 import { scrubPii, sha256Hex, tokenizeIndexTerms } from './hash.js';
 import type {
   CanonicalRecord,
+  ExtractedSummary,
   ExtractorAdapter,
   MemoryTier,
   RsymContextRef,
@@ -14,10 +15,16 @@ import type {
   RsymContextResult,
   RsymExpandError,
   RsymExpandResult,
+  RsymRefError,
+  RsymReindexInput,
+  RsymReindexResult,
   RsymStoreError,
   RsymStoreInput,
   RsymStoreResult,
+  RsymUpdateCanonicalInput,
+  RsymUpdateCanonicalResult,
   StorageAdapter,
+  StorageIntegrityReport,
   SymbolicRecord,
   ValidationReport,
 } from './types.js';
@@ -149,23 +156,65 @@ export class RsymEngine {
     const scrubbedTitle = scrubPii(title);
     const canonicalText = scrubbedCanonical.cleaned;
     const digest = sha256Hex(canonicalText);
+    let piiRedactions = scrubbedCanonical.redactionCount + scrubbedTitle.redactionCount;
 
-    const seq = targetStore.nextSequence();
-    const seqPad = String(seq).padStart(2, '0');
-    const canonicalId = `CAN_${project.slice(0, 10)}_${seqPad}`;
-    const symbolId = `SYM_${project.slice(0, 10)}_${seqPad}`;
-    const nowIso = new Date().toISOString();
+    const scrubList = (items: string[] | undefined): string[] | undefined => {
+      if (!items) return undefined;
+      const out: string[] = [];
+      for (const item of items) {
+        const s = scrubPii(item.trim());
+        piiRedactions += s.redactionCount;
+        if (s.cleaned) out.push(s.cleaned);
+      }
+      return out;
+    };
+    const scrubbedObservations = scrubList(input.observations);
+    const scrubbedConstraints = scrubList(input.constraints);
+    const scrubbedOpenTasks = scrubList(input.openTasks);
 
     const metadata: Record<string, string> = {};
     if (input.metadata) {
       for (const [k, v] of Object.entries(input.metadata)) {
         const cleanK = k.trim().toUpperCase();
-        const cleanV = scrubPii(v.trim()).cleaned;
-        if (cleanK && cleanV) metadata[cleanK] = cleanV;
+        const scrubbedV = scrubPii(v.trim());
+        piiRedactions += scrubbedV.redactionCount;
+        if (cleanK && scrubbedV.cleaned) metadata[cleanK] = scrubbedV.cleaned;
       }
     }
 
-    const extracted = await this.extractor.extract(input, canonicalText);
+    // Explicit upsert: re-storing an existing sourceId keeps its canonical/symbol IDs
+    // instead of minting new ones (and cascade-wiping the linked card).
+    const nowIso = new Date().toISOString();
+    const existingSym = targetStore.findSymbolicByRef(sourceId);
+    const existingCan = existingSym ? targetStore.getCanonicalById(existingSym.canonicalId) : null;
+    let canonicalId: string;
+    let symbolId: string;
+    let createdAtIso: string;
+    if (existingSym && existingCan && existingCan.sourceId === sourceId) {
+      canonicalId = existingCan.id;
+      symbolId = existingSym.symbolId;
+      createdAtIso = existingCan.createdAtIso;
+    } else {
+      const seq = targetStore.nextSequence();
+      const seqPad = String(seq).padStart(2, '0');
+      canonicalId = `CAN_${project.slice(0, 10)}_${seqPad}`;
+      symbolId = `SYM_${project.slice(0, 10)}_${seqPad}`;
+      createdAtIso = nowIso;
+    }
+
+    const cleanedInput: RsymStoreInput = {
+      title: scrubbedTitle.cleaned,
+      project,
+      sourceId,
+      domain,
+      tier,
+      canonicalText,
+      metadata,
+      observations: scrubbedObservations,
+      constraints: scrubbedConstraints,
+      openTasks: scrubbedOpenTasks,
+    };
+    const extracted = await this.extractor.extract(cleanedInput, canonicalText);
 
     const canonical: CanonicalRecord = {
       id: canonicalId,
@@ -174,7 +223,7 @@ export class RsymEngine {
       project,
       domain,
       tier,
-      createdAtIso: nowIso,
+      createdAtIso,
       updatedAtIso: nowIso,
       canonicalText,
       metadata,
@@ -183,9 +232,201 @@ export class RsymEngine {
       sha256: digest,
     };
 
+    const symbolic = this.buildSymbolicRecord(canonical, symbolId, extracted);
+    const validation = validateSymbolicAgainstCanonical(symbolic, canonical);
+    if (!validation.valid) {
+      return {
+        ok: false,
+        error: `Extraction invariant check failed before persistence: ${validation.notes}`,
+      };
+    }
+
+    targetStore.savePair(canonical, symbolic);
+
+    return {
+      ok: true,
+      canonical,
+      symbolic,
+      validation,
+      piiRedactions,
+      storedInTier: tier,
+    };
+  }
+
+  /**
+   * MCP Tool 4: `rsym_update_canonical`
+   * Mutates canonical text in place (PII-scrubbed, new SHA-256) WITHOUT rewriting the
+   * symbolic card, so the record surfaces as `STALE_DRIFT` until an explicit `rsym_reindex`.
+   */
+  updateCanonical(input: RsymUpdateCanonicalInput): RsymUpdateCanonicalResult | RsymRefError {
+    const cleanRef = input.refId.trim();
+    const rawText = input.canonicalText.trim();
+    if (!cleanRef || rawText.length < 16) {
+      return {
+        ok: false,
+        requestedRef: input.refId,
+        error: 'rsym_update_canonical requires ref_id and canonical_text (>= 16 chars).',
+      };
+    }
+
+    for (const store of this.getActiveStores()) {
+      const symbolic = store.findSymbolicByRef(cleanRef);
+      if (!symbolic) continue;
+
+      const can = store.getCanonicalById(symbolic.canonicalId);
+      if (!can) {
+        return {
+          ok: false,
+          requestedRef: cleanRef,
+          error: `Canonical record "${symbolic.canonicalId}" missing for symbol "${symbolic.symbolId}".`,
+        };
+      }
+
+      const scrubbedText = scrubPii(rawText);
+      let piiRedactions = scrubbedText.redactionCount;
+
+      let nextTitle = can.title;
+      if (input.title?.trim()) {
+        const t = scrubPii(input.title.trim());
+        piiRedactions += t.redactionCount;
+        nextTitle = t.cleaned;
+      }
+
+      const scrubList = (items: string[]): string[] => {
+        const out: string[] = [];
+        for (const item of items) {
+          const s = scrubPii(item.trim());
+          piiRedactions += s.redactionCount;
+          if (s.cleaned) out.push(s.cleaned);
+        }
+        return out;
+      };
+
+      const updated: CanonicalRecord = {
+        ...can,
+        title: nextTitle,
+        updatedAtIso: new Date().toISOString(),
+        canonicalText: scrubbedText.cleaned,
+        constraints: input.constraints ? scrubList(input.constraints) : can.constraints,
+        openTasks: input.openTasks ? scrubList(input.openTasks) : can.openTasks,
+        sha256: sha256Hex(scrubbedText.cleaned),
+      };
+
+      store.updateCanonicalRecord(updated);
+      const validation = validateSymbolicAgainstCanonical(symbolic, updated);
+      return {
+        ok: true,
+        requestedRef: cleanRef,
+        canonical: updated,
+        symbolic,
+        validation,
+        piiRedactions,
+        markedStale: validation.status === 'STALE_DRIFT',
+      };
+    }
+
+    return {
+      ok: false,
+      requestedRef: cleanRef,
+      error: `Reference "${cleanRef}" not found in RSYM memory.`,
+    };
+  }
+
+  /**
+   * MCP Tool 5: `rsym_reindex`
+   * Explicitly re-derives the symbolic card from the authoritative canonical record,
+   * re-verifies it, and clears `STALE_DRIFT`.
+   */
+  async reindex(input: RsymReindexInput): Promise<RsymReindexResult | RsymRefError> {
+    const cleanRef = input.refId.trim();
+    if (!cleanRef) {
+      return {
+        ok: false,
+        requestedRef: input.refId,
+        error: 'Provide a symbolId, canonicalId, or sourceId to reindex.',
+      };
+    }
+
+    for (const store of this.getActiveStores()) {
+      const symbolic = store.findSymbolicByRef(cleanRef);
+      if (!symbolic) continue;
+
+      const can = store.getCanonicalById(symbolic.canonicalId);
+      if (!can) {
+        return {
+          ok: false,
+          requestedRef: cleanRef,
+          error: `Canonical record "${symbolic.canonicalId}" missing for symbol "${symbolic.symbolId}".`,
+        };
+      }
+
+      const previousSha256 = symbolic.verifiedCanonicalSha256;
+      const liveSha = sha256Hex(can.canonicalText);
+      const scrubAll = (items: string[]): string[] => items.map((s) => scrubPii(s.trim()).cleaned);
+
+      const reInput: RsymStoreInput = {
+        title: can.title,
+        project: can.project,
+        sourceId: can.sourceId,
+        domain: can.domain,
+        tier: can.tier,
+        canonicalText: can.canonicalText,
+        metadata: can.metadata,
+        observations: input.observations ? scrubAll(input.observations) : undefined,
+        constraints: scrubAll(input.constraints ?? can.constraints),
+        openTasks: scrubAll(input.openTasks ?? can.openTasks),
+      };
+      const extracted = await this.extractor.extract(reInput, can.canonicalText);
+
+      const synced: CanonicalRecord = {
+        ...can,
+        updatedAtIso: new Date().toISOString(),
+        constraints: extracted.constraints,
+        openTasks: extracted.openTasks,
+        sha256: liveSha,
+      };
+      const refreshed = this.buildSymbolicRecord(synced, symbolic.symbolId, extracted);
+      const validation = validateSymbolicAgainstCanonical(refreshed, synced);
+      if (!validation.valid) {
+        return {
+          ok: false,
+          requestedRef: cleanRef,
+          error: `Reindex failed invariant verification: ${validation.notes}`,
+        };
+      }
+
+      store.savePair(synced, refreshed);
+      return {
+        ok: true,
+        requestedRef: cleanRef,
+        canonical: synced,
+        symbolic: refreshed,
+        validation,
+        previousSha256,
+        newSha256: liveSha,
+      };
+    }
+
+    return {
+      ok: false,
+      requestedRef: cleanRef,
+      error: `Reference "${cleanRef}" not found in RSYM memory.`,
+    };
+  }
+
+  /** Per-storage integrity reports (primary first, then the dedicated volatile store if any). */
+  checkIntegrity(): StorageIntegrityReport[] {
+    return this.getActiveStores().map((s) => s.checkIntegrity());
+  }
+
+  private buildSymbolicRecord(
+    canonical: CanonicalRecord,
+    symbolId: string,
+    extracted: ExtractedSummary
+  ): SymbolicRecord {
     const headerFields: Array<{ key: string; value: string }> = [
-      { key: 'PROJECT', value: project },
-      ...Object.entries(metadata).map(([key, value]) => ({ key, value })),
+      { key: 'PROJECT', value: canonical.project },
+      ...Object.entries(canonical.metadata).map(([key, value]) => ({ key, value })),
     ];
 
     const renderedBlock = renderStructuredSymbolicBlock({
@@ -194,50 +435,38 @@ export class RsymEngine {
       observations: extracted.observations,
       constraints: extracted.constraints,
       openTasks: extracted.openTasks,
-      sourceId,
+      sourceId: canonical.sourceId,
       includeConstraints: true,
     });
 
     const indexTerms = tokenizeIndexTerms(
       [
-        project,
-        sourceId,
+        canonical.project,
+        canonical.sourceId,
         canonical.title,
         canonical.domain,
-        ...Object.values(metadata),
+        ...Object.values(canonical.metadata),
         ...extracted.observations,
         ...extracted.constraints,
         ...extracted.openTasks,
-        canonicalText,
+        canonical.canonicalText,
       ].join(' ')
     );
 
-    const symbolic: SymbolicRecord = {
+    return {
       symbolId,
-      canonicalId,
-      sourceId,
-      project,
-      tier,
+      canonicalId: canonical.id,
+      sourceId: canonical.sourceId,
+      project: canonical.project,
+      tier: canonical.tier,
       headerFields,
       observations: extracted.observations,
       constraints: extracted.constraints,
       openTasks: extracted.openTasks,
       renderedBlock,
-      verifiedCanonicalSha256: digest,
+      verifiedCanonicalSha256: canonical.sha256,
       indexTerms,
       derivedBy: extracted.derivedBy,
-    };
-
-    const validation = validateSymbolicAgainstCanonical(symbolic, canonical);
-    targetStore.savePair(canonical, symbolic);
-
-    return {
-      ok: true,
-      canonical,
-      symbolic,
-      validation,
-      piiRedactions: scrubbedCanonical.redactionCount + scrubbedTitle.redactionCount,
-      storedInTier: tier,
     };
   }
 

@@ -1,5 +1,10 @@
 import { tokenizeIndexTerms } from '../core/hash.js';
-import type { CanonicalRecord, StorageAdapter, SymbolicRecord } from '../core/types.js';
+import type {
+  CanonicalRecord,
+  StorageAdapter,
+  StorageIntegrityReport,
+  SymbolicRecord,
+} from '../core/types.js';
 
 /**
  * Zero-persistence in-memory storage adapter.
@@ -25,8 +30,58 @@ export class VolatileRamStorageAdapter implements StorageAdapter {
   }
 
   savePair(canonical: CanonicalRecord, symbolic: SymbolicRecord): void {
+    // Keep sourceId unique: drop any older canonical record (and its cards) for the same source.
+    for (const [oldId, rec] of this.canonical.entries()) {
+      if (rec.sourceId === canonical.sourceId && oldId !== canonical.id) {
+        this.deleteByCanonicalId(oldId);
+      }
+    }
     this.canonical.set(canonical.id, canonical);
     this.symbolic.set(symbolic.symbolId, symbolic);
+  }
+
+  updateCanonicalRecord(canonical: CanonicalRecord): void {
+    if (!this.canonical.has(canonical.id)) {
+      throw new Error(`Canonical record "${canonical.id}" not found in volatile RAM.`);
+    }
+    this.canonical.set(canonical.id, canonical);
+  }
+
+  deleteByCanonicalId(canonicalId: string): boolean {
+    const existed = this.canonical.delete(canonicalId);
+    for (const [symId, sym] of this.symbolic.entries()) {
+      if (sym.canonicalId === canonicalId) {
+        this.symbolic.delete(symId);
+      }
+    }
+    return existed;
+  }
+
+  checkIntegrity(): StorageIntegrityReport {
+    const issues: string[] = [];
+    let orphans = 0;
+    let stale = 0;
+    for (const sym of this.symbolic.values()) {
+      const can = this.canonical.get(sym.canonicalId);
+      if (!can) {
+        orphans += 1;
+        issues.push(`Orphan symbolic "${sym.symbolId}" missing canonical "${sym.canonicalId}".`);
+      } else if (sym.verifiedCanonicalSha256 !== can.sha256) {
+        stale += 1;
+      }
+    }
+    return {
+      ok: orphans === 0,
+      kind: 'volatile_ram',
+      schemaVersion: 2,
+      sqliteIntegrity: 'n/a (volatile_ram)',
+      canonicalCount: this.canonical.size,
+      symbolicCount: this.symbolic.size,
+      ftsCount: this.symbolic.size,
+      orphanSymbolicCount: orphans,
+      staleDriftCount: stale,
+      issues,
+    };
   }
 
   listCanonical(): CanonicalRecord[] {
