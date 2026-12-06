@@ -116,6 +116,16 @@ class RsymEngine:
         self._primary_storage = storage
         self._volatile_storage = volatile_storage
         self._extractor: ExtractorAdapter = extractor or DeterministicExtractor()
+        # rsym_ingest reads server-side paths; transports exposed beyond stdio may switch it off.
+        self.allow_path_ingest = True
+
+    @property
+    def extractor_name(self) -> str:
+        return self._extractor.name
+
+    @property
+    def primary_storage(self) -> StorageAdapter:
+        return self._primary_storage
 
     def store(self, inp: RsymStoreInput) -> RsymStoreResult:
         """MCP tool `rsym_store`: PII-scrub, enforce durable/volatile boundary, auto-extract constraints & verify."""
@@ -612,6 +622,29 @@ class RsymEngine:
             requested_ref=clean_ref,
             error=f'Reference "{clean_ref}" not found in RSYM memory.',
         )
+
+    def index(
+        self, project: str | None = None, source_prefix: str | None = None
+    ) -> list[tuple[CanonicalRecord, SymbolicRecord, ValidationReport]]:
+        """List records (optionally one project / source_id prefix) in file and part order."""
+        proj = "_".join(project.strip().upper().split()) if project else None
+        prefix = source_prefix.lower() if source_prefix else None
+        rows: list[tuple[CanonicalRecord, SymbolicRecord, ValidationReport]] = []
+        for store in self._get_active_stores():
+            cans = {c.id: c for c in store.list_canonical()}
+            for sym in store.list_symbolic():
+                can = cans.get(sym.canonical_id)
+                if can is None or (proj and can.project != proj):
+                    continue
+                if prefix and not can.source_id.lower().startswith(prefix):
+                    continue
+                rows.append((can, sym, validate_symbolic_against_canonical(sym, can)))
+
+        def order(row: tuple[CanonicalRecord, SymbolicRecord, ValidationReport]) -> tuple[str, int]:
+            base, _, part = row[0].source_id.partition("#")
+            return (base.lower(), int(part) if part.isdigit() else 0)
+
+        return sorted(rows, key=order)
 
     def check_integrity(self) -> list[StorageIntegrityReport]:
         return [s.check_integrity() for s in self._get_active_stores()]

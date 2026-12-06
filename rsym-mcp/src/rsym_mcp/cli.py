@@ -77,6 +77,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.transport == "http":
+            engine.allow_path_ingest = os.environ.get("RSYM_HTTP_ALLOW_INGEST") == "1"
             handle = start_rsym_http_server(engine, host=args.host, port=args.port)
             sys.stderr.write(
                 f"[rsym-mcp] Ready on Streamable HTTP {handle.url} "

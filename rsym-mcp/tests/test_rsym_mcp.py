@@ -443,7 +443,7 @@ class TestRsymMcpCore(unittest.TestCase):
             lines = [json.loads(line) for line in out_stream.getvalue().splitlines() if line.strip()]
             self.assertEqual(len(lines), 4)  # notification yields no response
             self.assertEqual(lines[0]["id"], 1)
-            self.assertEqual(len(lines[1]["result"]["tools"]), 5)
+            self.assertEqual(len(lines[1]["result"]["tools"]), 7)
             store_payload = json.loads(lines[2]["result"]["content"][0]["text"])
             self.assertEqual(store_payload["status"], "stored")
             self.assertEqual(store_payload["validation"], "VERIFIED")
@@ -515,7 +515,7 @@ class TestRsymMcpCore(unittest.TestCase):
                 tool_names = [t["name"] for t in list_resp["result"]["tools"]]  # type: ignore[index]
                 self.assertEqual(
                     tool_names,
-                    ["rsym_context", "rsym_expand", "rsym_store", "rsym_update_canonical", "rsym_reindex"],
+                    ["rsym_context", "rsym_expand", "rsym_store", "rsym_update_canonical", "rsym_reindex", "rsym_ingest", "rsym_index"],
                 )
 
                 # 5. Full 5-tool lifecycle: store -> update_canonical -> context (STALE) -> reindex -> expand
@@ -654,9 +654,9 @@ class TestRsymMcpCore(unittest.TestCase):
         )
 
     def test_10_agent_sdk_and_framework_integrations(self) -> None:
-        self.assertEqual(len(get_openai_tools()), 5)
-        self.assertEqual(len(get_anthropic_tools()), 5)
-        self.assertEqual(len(get_gemini_tools()[0]["function_declarations"]), 5)
+        self.assertEqual(len(get_openai_tools()), 7)
+        self.assertEqual(len(get_anthropic_tools()), 7)
+        self.assertEqual(len(get_gemini_tools()[0]["function_declarations"]), 7)
 
         ram = VolatileRamStorageAdapter()
         eng = RsymEngine(storage=ram)
@@ -687,8 +687,8 @@ class TestRsymMcpCore(unittest.TestCase):
             # LangChain/LangGraph & CrewAI adapters
             lc_tools = {t.name: t for t in as_langchain_tools(eng)}
             crew_tools = {t.name: t for t in as_crewai_tools(eng)}
-            self.assertEqual(len(lc_tools), 5)
-            self.assertEqual(len(crew_tools), 5)
+            self.assertEqual(len(lc_tools), 7)
+            self.assertEqual(len(crew_tools), 7)
 
             lc_ctx = lc_tools["rsym_context"].invoke({"query": "private signing keys", "max_tokens": 300})
             self.assertIn("NEVER expose private signing keys", lc_ctx)

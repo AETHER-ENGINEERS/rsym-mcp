@@ -20,7 +20,9 @@ from pathlib import Path
 
 from .dsl import estimate_bpe_tokens
 from .engine import RsymEngine
+from .extractors import CODE_DOMAIN
 from .hashing import scrub_pii, sha256_hex
+from .prose import clean_inline, shorten
 from .types import EVIDENCE_CLASSES, RsymStoreInput, StorageAdapter
 
 SKIP_DIRS = frozenset(
@@ -231,6 +233,109 @@ def split_sections(text: str, max_chars: int) -> list[str]:
     return [p.strip() for p in parts if len(p.strip()) >= MIN_CANONICAL_CHARS] or [text[:max_chars]]
 
 
+MARKDOWN_EXTS = frozenset({".md", ".markdown", ".mdx"})
+PROSE_EXTS = MARKDOWN_EXTS | frozenset({".txt", ".rst", ".tex", ".org", ""})
+_HEADING_LINE = re.compile(r"^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
+_FENCE_LINE = re.compile(r"^\s*(```|~~~)")
+
+
+@dataclass
+class PlannedPart:
+    body: str
+    section: str = ""  # heading path at the start of the part
+    covers: list[str] = field(default_factory=list)  # other same-level headings inside it
+
+
+@dataclass
+class _Block:
+    level: int  # 0 = text before the first heading
+    path: list[str]
+    text: str
+
+
+def _heading_title(raw: str) -> str:
+    return shorten(clean_inline(raw), 90)
+
+
+def _markdown_blocks(text: str) -> list[_Block]:
+    """Split Markdown at headings (outside code fences), tracking the heading path."""
+    blocks: list[_Block] = []
+    stack: list[tuple[int, str]] = []
+    cur_lines: list[str] = []
+    cur_level, cur_path = 0, []
+    in_fence = False
+    for line in text.splitlines(keepends=True):
+        if _FENCE_LINE.match(line):
+            in_fence = not in_fence
+        m = None if in_fence else _HEADING_LINE.match(line.rstrip("\n"))
+        if m:
+            if cur_lines:
+                blocks.append(_Block(cur_level, cur_path, "".join(cur_lines)))
+            level, title = len(m.group(1)), _heading_title(m.group(2))
+            while stack and stack[-1][0] >= level:
+                stack.pop()
+            stack.append((level, title))
+            cur_lines, cur_level, cur_path = [line], level, [t for _l, t in stack]
+        else:
+            cur_lines.append(line)
+    if cur_lines:
+        blocks.append(_Block(cur_level, cur_path, "".join(cur_lines)))
+    return blocks
+
+
+def _section_label(path: list[str]) -> str:
+    # Drop a lone document title (# Title) from the path when deeper headings exist.
+    return " › ".join(path[-3:])
+
+
+def plan_parts(text: str, rel_path: str, max_chars: int) -> list[PlannedPart]:
+    """Plan a file's records. Markdown splits at headings (preferring the main section level),
+    other text at paragraphs. Concatenating the parts reproduces the text."""
+    text = text.strip()
+    ext = os.path.splitext(rel_path)[1].lower()
+    blocks = _markdown_blocks(text) if ext in MARKDOWN_EXTS else []
+    headed = [b for b in blocks if b.level]
+    if not headed:
+        return [PlannedPart(body=p) for p in split_sections(text, max_chars)]
+
+    levels = [b.level for b in headed]
+    repeated = sorted({lv for lv in levels if levels.count(lv) >= 2})
+    break_level = repeated[0] if repeated else min(levels)
+
+    groups: list[list[_Block]] = []
+    cur: list[_Block] = []
+    cur_len = 0
+    for b in blocks:
+        blen = len(b.text)
+        prefer_break = 0 < b.level <= break_level and cur_len >= max_chars * 0.6
+        if cur and (cur_len + blen > max_chars or prefer_break):
+            groups.append(cur)
+            cur, cur_len = [], 0
+        cur.append(b)
+        cur_len += blen
+    if cur:
+        groups.append(cur)
+
+    parts: list[PlannedPart] = []
+    for g in groups:
+        body = "".join(b.text for b in g).strip()
+        first = next((b for b in g if b.level), None)
+        section = _section_label(first.path) if first else ""
+        inner = [b for b in g if b.level and b is not first]
+        covers: list[str] = []
+        if inner:
+            top = min(b.level for b in inner)
+            covers = [b.path[-1] for b in inner if b.level == top][:8]
+        if len(body) > max_chars:
+            pieces = split_sections(body, max_chars)
+            for k, piece in enumerate(pieces, start=1):
+                label = section if k == 1 else f"{section} (cont. {k}/{len(pieces)})"
+                parts.append(PlannedPart(body=piece, section=label, covers=covers if k == 1 else []))
+        elif len(body) >= MIN_CANONICAL_CHARS:
+            parts.append(PlannedPart(body=body, section=section, covers=covers))
+    return parts or [PlannedPart(body=text)]
+
+
 def _part_label(part_text: str) -> str:
     for line in part_text.splitlines():
         s = line.strip()
@@ -287,9 +392,11 @@ def ingest_path(
     seen: set[str] = set()
 
     for rel, text in files:
-        sections = split_sections(text, max_section_chars)
-        n = len(sections)
-        for i, body in enumerate(sections, start=1):
+        planned = plan_parts(text, rel, max_section_chars)
+        domain = "document" if os.path.splitext(rel)[1].lower() in PROSE_EXTS else CODE_DOMAIN
+        n = len(planned)
+        for i, part in enumerate(planned, start=1):
+            body = part.body
             source_id = f"{prefix}{rel}" if n == 1 else f"{prefix}{rel}#{i}"
             seen.add(source_id.lower())
             header = f"=== FILE: {rel} ===" if n == 1 else f"=== FILE: {rel} (part {i}/{n}) ==="
@@ -305,6 +412,9 @@ def ingest_path(
                 and existing.canonical.source_id == source_id
                 and existing.canonical.sha256 == _canonical_digest(canonical_text)
                 and existing.canonical.metadata.get("EVIDENCE") == evidence
+                and existing.canonical.metadata.get("SECTION", "") == part.section
+                and existing.symbolic is not None
+                and existing.symbolic.derived_by == engine.extractor_name
             ):
                 rec.action = "unchanged"
                 rec.symbol_id = existing.symbolic.symbol_id if existing.symbolic else None
@@ -314,17 +424,23 @@ def ingest_path(
             if dry_run:
                 continue
 
-            label_text = _part_label(body) if n > 1 else ""
-            title = rel if n == 1 else f"{rel} [{i}/{n}]" + (f" {label_text}" if label_text else "")
-            metadata = {"FILE": rel, "RAW_SIZE": f"{raw_tok} tok"}
+            label_text = part.section or (_part_label(body) if n > 1 else "")
+            title = rel if not label_text else f"{rel} › {label_text}"
+            metadata = {"FILE": rel}
+            if part.section:
+                metadata["SECTION"] = part.section
+            if part.covers:
+                metadata["COVERS"] = "; ".join(part.covers)
             if n > 1:
                 metadata["PART"] = f"{i}/{n}"
+            metadata["RAW_SIZE"] = f"{raw_tok} tok"
             res = engine.store(
                 RsymStoreInput(
                     title=title,
                     project=key,
                     source_id=source_id,
                     canonical_text=canonical_text,
+                    domain=domain,
                     metadata=metadata,
                     evidence=evidence,
                 )
