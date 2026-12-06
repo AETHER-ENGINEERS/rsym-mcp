@@ -203,7 +203,7 @@ export class SqliteStorageAdapter implements StorageAdapter {
     const ftsQuery = terms.map((t) => `"${t.replace(/"/g, '')}"*`).join(' OR ');
     const rows = this.db
       .prepare(
-        `SELECT s.*, (-bm25(symbolic_fts, 0.0, 4.0, 4.0, 3.0, 2.0, 1.0)) AS rank_score
+        `SELECT s.*, (-bm25(symbolic_fts, 4.0, 4.0, 3.0, 2.0, 1.0)) AS rank_score
          FROM symbolic_fts
          JOIN symbolic_records s ON s.symbol_id = symbolic_fts.symbol_id
          WHERE symbolic_fts MATCH ?

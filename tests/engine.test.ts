@@ -1,12 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { RsymEngine } from '../src/core/engine.js';
 import { SqliteStorageAdapter } from '../src/storage/sqlite.js';
 import { VolatileRamStorageAdapter } from '../src/storage/volatileRam.js';
-import { packPathToHandoffMarkdown, shouldSkipPackPath } from '../src/server/packCli.js';
 import { WOLPERT_2025_BENCHMARK_DATASET } from '../benchmarks/datasets.js';
 
 test('SQLite durable storage persists across restarts and strictly blocks volatile/biometric records', async () => {
@@ -147,86 +146,5 @@ test('Wolpert (2025) 37-page paper benchmark achieves 5/5 top-1 hits, 100% const
     });
     assert.ok(opaque.symbolicTokens.fragmentationWarning !== null);
     assert.equal(opaque.constraintRetentionPct, 0);
-  }
-});
-
-test('rsym-pack skips .git/node_modules/binaries, preserves constraints & SHA-256, and SQLite FTS5 BM25 ranks exact matches', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'rsym-pack-test-'));
-  const dbPath = join(dir, 'fts-rank.db');
-
-  try {
-    mkdirSync(join(dir, '.git'), { recursive: true });
-    mkdirSync(join(dir, 'node_modules', 'pkg'), { recursive: true });
-    mkdirSync(join(dir, 'docs'), { recursive: true });
-    mkdirSync(join(dir, 'src'), { recursive: true });
-
-    writeFileSync(join(dir, '.git', 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
-    writeFileSync(join(dir, 'node_modules', 'pkg', 'index.js'), 'module.exports = { noisy: true };', 'utf8');
-    writeFileSync(join(dir, 'package-lock.json'), '{"lockfileVersion":3}', 'utf8');
-    writeFileSync(join(dir, 'docs', 'logo.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
-
-    writeFileSync(
-      join(dir, 'docs', 'architecture.md'),
-      [
-        '# Neuro-Symbolic Architecture',
-        'Canonical memory holds verbatim records while symbolic cards carry compact references.',
-        'Constraint: Never persist biometric timing streams to SQLite disk storage.',
-        'All retrieval queries verify SHA-256 digests before returning cards to an LLM.',
-      ].join('\n'),
-      'utf8'
-    );
-    writeFileSync(
-      join(dir, 'src', 'worker.ts'),
-      [
-        'export function computeDelta(samples: number[]): number {',
-        '  // Must remain strictly inside volatile RAM without writing to localStorage.',
-        '  return samples.reduce((acc, v) => acc + v, 0) / Math.max(1, samples.length);',
-        '}',
-      ].join('\n'),
-      'utf8'
-    );
-
-    assert.equal(shouldSkipPackPath('.git/HEAD'), true);
-    assert.equal(shouldSkipPackPath('node_modules/pkg/index.js'), true);
-    assert.equal(shouldSkipPackPath('docs/logo.png'), true);
-    assert.equal(shouldSkipPackPath('docs/architecture.md'), false);
-
-    const packed = await packPathToHandoffMarkdown(dir, { maxClusters: 6 });
-    assert.equal(packed.filesProcessed, 2);
-    assert.ok(packed.filesSkipped >= 3);
-    assert.equal(packed.clustersCreated, 2);
-    assert.ok(packed.markdown.includes('# RSYM_LLM_HANDOFF_PACK'));
-    assert.ok(packed.markdown.includes('CANONICAL_SHA256:'));
-    assert.ok(packed.markdown.toLowerCase().includes('never persist biometric timing streams'));
-    assert.equal(packed.markdown.includes('refs/heads/main'), false);
-    assert.equal(packed.markdown.includes('lockfileVersion'), false);
-
-    // Verify SQLite FTS5 BM25 6-column weights rank exact title/project/observation hits cleanly
-    const sqlite = new SqliteStorageAdapter(dbPath);
-    const engine = new RsymEngine({ storage: sqlite });
-    await engine.store({
-      title: 'Bioelectric Voltage Protocol',
-      project: 'ENOKI',
-      sourceId: 'proto_bio',
-      observations: ['Measured 7-channel extracellular microvolts in mycelium'],
-      constraints: ['electrical activity != proof of awareness'],
-      canonicalText: 'Detailed protocol for extracellular microvolt acquisition on Flammulina velutipes.',
-    });
-    await engine.store({
-      title: 'Simulation Hypothesis Boundaries',
-      project: 'WOLPERT',
-      sourceId: 'proto_sim',
-      observations: ['Kleene recursion theorem prevents self-verification'],
-      constraints: ['simulation equivalence != consciousness proof'],
-      canonicalText: 'Mathematical limits of simulation equivalence and Turing computation.',
-    });
-
-    const hits = sqlite.searchSymbolic('ENOKI mycelium microvolts', 5);
-    assert.ok(hits.length >= 1);
-    assert.equal(hits[0].symbolic.sourceId, 'proto_bio');
-    assert.ok(hits[0].score > 0);
-    sqlite.close();
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
   }
 });

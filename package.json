@@ -4,23 +4,13 @@
   "description": "Model-independent progressive-disclosure MCP memory layer (rsym_context -> rsym_expand -> rsym_store) with canonical/symbolic separation, verbatim constraint retention, SHA-256 drift detection, and durable vs. volatile-RAM storage tiers.",
   "type": "module",
   "license": "MIT",
-  "author": "OmnisMutus",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/OmnisMutus/rsym-mcp.git"
-  },
-  "homepage": "https://github.com/OmnisMutus/rsym-mcp#readme",
-  "bugs": {
-    "url": "https://github.com/OmnisMutus/rsym-mcp/issues"
-  },
   "engines": {
     "node": ">=22.5.0"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
-    "rsym-mcp": "./dist/server/cli.js",
-    "rsym-pack": "./dist/server/packCli.js"
+    "rsym-mcp": "./dist/server/cli.js"
   },
   "files": [
     "dist",
@@ -33,7 +23,6 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "tsx --test tests/*.test.ts",
     "bench": "tsx benchmarks/run-bench.ts",
-    "pack": "tsx src/server/packCli.ts",
     "start": "node dist/server/cli.js"
   },
   "keywords": [

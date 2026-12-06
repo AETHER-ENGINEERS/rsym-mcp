@@ -1,4 +1,4 @@
-import type { RsymStoreInput } from '../src/core/types.js';
+import type { RsymStoreInput } from '../core/types.js';
 
 export interface BenchmarkDataset {
   id: string;

@@ -6,9 +6,3 @@ export * from './core/engine.js';
 export * from './storage/volatileRam.js';
 export * from './storage/sqlite.js';
 export { createRsymMcpServer } from './server/mcpServer.js';
-export {
-  packPathToHandoffMarkdown,
-  parsePackCliArgs,
-  shouldSkipPackPath,
-} from './server/packCli.js';
-export type { PackCliArgs, PackClusterSummary, PackOptions, PackResult } from './server/packCli.js';

@@ -42,21 +42,12 @@ Ordinary summarization silently loses evidence and drops caveats. Standard RAG c
 ## Quick Start (Requires Node 22.5+ — Zero Native C++ Build)
 
 ```bash
-git clone https://github.com/OmnisMutus/rsym-mcp.git
+git clone https://github.com/<your-org>/rsym-mcp.git
 cd rsym-mcp
 npm install
 npm run build
 npm test
 npm run bench
-```
-
-### Compress Any Local File or Folder into an AI Handoff Pack (`rsym-pack`)
-
-Compress a large Markdown file or repository folder locally (auto-skipping `.git`, `node_modules`, lockfiles, and binaries) into a compact, SHA-256-verified `RSYM_LLM_HANDOFF_PACK` you can paste into any LLM chat:
-
-```bash
-npm run pack -- ./docs/big-spec.md --out rsym-pack.md
-npm run pack -- ./my-project-folder --max-clusters 8
 ```
 
 ### Connect to Claude Desktop / Cursor (`mcpServers`)
@@ -97,7 +88,7 @@ Tested on David H. Wolpert (2025), *"What computer science has to say about the 
 - **Top-1 retrieval accuracy**: `5 / 5` (`100%`)
 - **Constraint retention**: `100%` across all 5 queries (`0%` under opaque shorthand anti-pattern)
 - **5-turn session (naive full PDF every turn)**: `226,385` tokens
-- **5-turn session (`rsym_context` + 40% `rsym_expand` rate)**: **`1,221` tokens (`-99.46%` heuristic / `>99.1%` o200k_base)**
+- **5-turn session (`rsym_context` + 40% `rsym_expand` rate)**: **`~1,800–2,000` tokens (`>99.1%` reduction)**
 
 ---
 

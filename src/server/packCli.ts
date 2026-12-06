@@ -201,67 +201,223 @@ function collectFilesFromDirectory(
   }
 }
 
+function splitTextByCharBudget(text: string, targetChars: number, maxParts: number): string[] {
+  const clean = text.trim();
+  if (!clean || maxParts <= 1 || clean.length <= targetChars) {
+    return clean ? [clean] : [];
+  }
+
+  const splitByWords = (segment: string, limit: number): string[] => {
+    const out: string[] = [];
+    let cursor = 0;
+    while (cursor < segment.length) {
+      if (segment.length - cursor <= limit) {
+        out.push(segment.slice(cursor).trim());
+        break;
+      }
+      let cut = segment.lastIndexOf(' ', cursor + limit);
+      if (cut <= cursor + Math.floor(limit * 0.45)) {
+        cut = cursor + limit;
+      }
+      const piece = segment.slice(cursor, cut).trim();
+      if (piece) out.push(piece);
+      cursor = cut;
+      while (cursor < segment.length && segment[cursor] === ' ') cursor += 1;
+    }
+    return out;
+  };
+
+  const splitLongLine = (line: string, limit: number): string[] => {
+    const sentences = line.split(/(?<=[.!?])\s+/).filter((s) => s.trim().length > 0);
+    if (sentences.length > 1) {
+      const out: string[] = [];
+      for (const s of sentences) {
+        if (s.length <= limit) out.push(s);
+        else out.push(...splitByWords(s, limit));
+      }
+      return out;
+    }
+    return splitByWords(line, limit);
+  };
+
+  const expandUnit = (unit: string): string[] => {
+    const trimmed = unit.trim();
+    if (!trimmed) return [];
+    if (trimmed.length <= targetChars) return [trimmed];
+
+    const lines = trimmed.split('\n').filter((l) => l.trim().length > 0);
+    if (lines.length > 1) {
+      const out: string[] = [];
+      for (const line of lines) {
+        if (line.length <= targetChars) out.push(line);
+        else out.push(...splitLongLine(line, targetChars));
+      }
+      return out;
+    }
+    return splitLongLine(trimmed, targetChars);
+  };
+
+  const units: string[] = [];
+  for (const para of clean.split(/\n{2,}/)) {
+    units.push(...expandUnit(para));
+  }
+  if (units.length <= 1) return [clean];
+
+  const chunks: string[] = [];
+  let current = '';
+  for (const unit of units) {
+    if (
+      current.length > 0 &&
+      current.length + unit.length + 2 > targetChars &&
+      chunks.length < maxParts - 1
+    ) {
+      chunks.push(current.trim());
+      current = unit;
+    } else {
+      current = current ? `${current}\n${unit}` : unit;
+    }
+  }
+  if (current.trim().length > 0) {
+    chunks.push(current.trim());
+  }
+  return chunks;
+}
+
+function matchPlainTextHeading(trimmed: string): string | null {
+  if (!trimmed || trimmed.length > 80) return null;
+  if (/[,;(]$/.test(trimmed)) return null;
+
+  const eqMatch = trimmed.match(/^={3,}\s*([^=]{3,72}?)\s*={3,}$/);
+  if (eqMatch) return eqMatch[1].trim();
+
+  const namedMatch = trimmed.match(
+    /^(?:Chapter|CHAPTER|Section|SECTION|Part|PART|Appendix|APPENDIX|Module|MODULE|Phase|PHASE|Batch|BATCH|Act|ACT)\s+(?:\d+(?:\.\d+)*|[IVXLCDM]+|[A-Z](?:\.\d+)?)(?:\s*[:.\-–—]\s*(.+)|\s*)$/
+  );
+  if (!namedMatch) return null;
+
+  const tail = (namedMatch[1] ?? '').trim();
+  if (tail.length > 56 || /\b(?:let|for a|we have|is a|are the|if and only if)\b/i.test(tail)) {
+    return null;
+  }
+  return trimmed;
+}
+
 function splitSingleFileIntoClusters(
   fileName: string,
   content: string,
   maxClusters: number
 ): ClusterDraft[] {
-  const lines = content.split(/\r?\n/);
-  const sections: Array<{ heading: string; body: string[] }> = [];
-  let current: { heading: string; body: string[] } = {
-    heading: basename(fileName, extname(fileName)) || fileName,
-    body: [],
-  };
+  const normalized = content.replace(/\r\n/g, '\n').trim();
+  const lines = normalized.split('\n');
+  const defaultTitle = basename(fileName, extname(fileName)) || fileName;
+
+  const mdSections: Array<{ heading: string; body: string[] }> = [];
+  const plainSections: Array<{ heading: string; body: string[] }> = [];
+
+  let curMd: { heading: string; body: string[] } = { heading: defaultTitle, body: [] };
+  let curPlain: { heading: string; body: string[] } = { heading: defaultTitle, body: [] };
 
   for (const line of lines) {
-    const headingMatch = line.match(/^#{1,3}\s+(.+?)\s*$/);
-    if (headingMatch) {
-      if (current.body.join('\n').trim().length >= 32) {
-        sections.push(current);
+    const trimmed = line.trim();
+    const mdMatch = trimmed.match(/^#{1,3}\s+(.+?)\s*$/);
+    if (mdMatch) {
+      if (curMd.body.join('\n').trim().length >= 32) {
+        mdSections.push(curMd);
       }
-      current = { heading: headingMatch[1].trim(), body: [line] };
+      curMd = { heading: mdMatch[1].replace(/[`*]/g, '').trim(), body: [line] };
     } else {
-      current.body.push(line);
+      curMd.body.push(line);
+    }
+
+    const plainTitle = matchPlainTextHeading(trimmed);
+    if (plainTitle) {
+      if (curPlain.body.join('\n').trim().length >= 32) {
+        plainSections.push(curPlain);
+      }
+      curPlain = { heading: plainTitle, body: [line] };
+    } else {
+      curPlain.body.push(line);
     }
   }
-  if (current.body.join('\n').trim().length >= 16) {
-    sections.push(current);
+  if (curMd.body.join('\n').trim().length >= 16) mdSections.push(curMd);
+  if (curPlain.body.join('\n').trim().length >= 16) plainSections.push(curPlain);
+
+  let rawBuckets: Array<{ heading: string; count: number; text: string }> = [];
+
+  const chosen =
+    mdSections.length >= 2
+      ? mdSections
+      : plainSections.length >= 2
+        ? plainSections
+        : mdSections;
+
+  if (chosen.length >= 2) {
+    rawBuckets = chosen.map((s) => ({
+      heading: s.heading,
+      count: 1,
+      text: s.body.join('\n').trim(),
+    }));
+  } else if (normalized.length > 2400 && maxClusters > 1) {
+    const desiredParts = Math.min(maxClusters, Math.max(2, Math.ceil(normalized.length / 2800)));
+    const targetChars = Math.max(1800, Math.ceil(normalized.length / desiredParts));
+    const pieces = splitTextByCharBudget(normalized, targetChars, desiredParts);
+    rawBuckets = pieces.map((piece, idx) => ({
+      heading: pieces.length === 1 ? defaultTitle : `${fileName} — Part ${idx + 1}`,
+      count: 1,
+      text: piece,
+    }));
+  } else {
+    rawBuckets = [{ heading: defaultTitle, count: 1, text: normalized }];
   }
 
-  // Fallback chunking by character budget when file has no headings
-  if (sections.length <= 1 && content.length > 6000 && maxClusters > 1) {
-    const targetChunks = Math.min(maxClusters, Math.max(2, Math.ceil(content.length / 6000)));
-    const chunkSize = Math.ceil(content.length / targetChunks);
-    const drafts: ClusterDraft[] = [];
-    for (let i = 0; i < targetChunks; i += 1) {
-      const slice = content.slice(i * chunkSize, (i + 1) * chunkSize).trim();
-      if (slice.length < 16) continue;
-      const idxPad = String(drafts.length + 1).padStart(2, '0');
-      drafts.push({
-        title: `${fileName} — Part ${drafts.length + 1}`,
-        project: deriveProjectCode(fileName),
-        sourceId: `${slugifyId(fileName, 28)}_${idxPad}`,
-        scope: `Part ${drafts.length + 1} of ${fileName}`,
-        canonicalText: slice,
-      });
+  // Sub-split any oversized section when spare cluster slots remain
+  if (rawBuckets.length < maxClusters && normalized.length > 3600) {
+    const expanded: Array<{ heading: string; count: number; text: string }> = [];
+    const targetParts = Math.min(maxClusters, Math.max(2, Math.ceil(normalized.length / 3200)));
+    const maxSecChars = Math.max(2400, Math.ceil((normalized.length / targetParts) * 1.35));
+
+    for (let i = 0; i < rawBuckets.length; i += 1) {
+      const bucket = rawBuckets[i];
+      const remainingOriginals = rawBuckets.length - i - 1;
+      const spareSlots = Math.max(1, maxClusters - expanded.length - remainingOriginals);
+
+      if (bucket.text.length > maxSecChars && spareSlots > 1) {
+        const neededParts = Math.min(spareSlots, Math.max(2, Math.ceil(bucket.text.length / maxSecChars)));
+        const subTargetChars = Math.max(1600, Math.ceil(bucket.text.length / neededParts));
+        const pieces = splitTextByCharBudget(bucket.text, subTargetChars, neededParts);
+        if (pieces.length >= 2) {
+          pieces.forEach((piece, pIdx) => {
+            expanded.push({
+              heading: `${bucket.heading} (${pIdx + 1})`,
+              count: 1,
+              text: piece,
+            });
+          });
+          continue;
+        }
+      }
+      expanded.push(bucket);
     }
-    return drafts;
+    rawBuckets = expanded;
   }
 
-  // Merge excess sections evenly into <= maxClusters buckets
-  const merged: Array<{ heading: string; count: number; text: string }> = [];
-  if (sections.length <= maxClusters) {
-    for (const s of sections) {
-      merged.push({ heading: s.heading, count: 1, text: s.body.join('\n').trim() });
+  // Merge excess sections evenly into <= maxClusters buckets (clean count label, no stacked "(merged)")
+  const merged: Array<{ baseHeading: string; heading: string; count: number; text: string }> = [];
+  if (rawBuckets.length <= maxClusters) {
+    for (const b of rawBuckets) {
+      merged.push({ baseHeading: b.heading, heading: b.heading, count: b.count, text: b.text });
     }
   } else {
-    const perBucket = Math.ceil(sections.length / maxClusters);
-    for (let i = 0; i < sections.length; i += perBucket) {
-      const slice = sections.slice(i, i + perBucket);
+    const perBucket = Math.ceil(rawBuckets.length / maxClusters);
+    for (let i = 0; i < rawBuckets.length; i += perBucket) {
+      const slice = rawBuckets.slice(i, i + perBucket);
+      const base = slice[0].heading;
+      const label = slice.length > 1 ? `${base} (+${slice.length - 1} sections)` : base;
       merged.push({
-        heading: slice[0].heading,
+        baseHeading: base,
+        heading: label,
         count: slice.length,
-        text: slice.map((s) => s.body.join('\n').trim()).join('\n\n'),
+        text: slice.map((s) => s.text).join('\n\n'),
       });
     }
   }
@@ -270,8 +426,8 @@ function splitSingleFileIntoClusters(
     const idxPad = String(idx + 1).padStart(2, '0');
     return {
       title: bucket.heading,
-      project: deriveProjectCode(bucket.heading),
-      sourceId: `${slugifyId(bucket.heading, 30)}_${idxPad}`,
+      project: deriveProjectCode(bucket.baseHeading),
+      sourceId: `${slugifyId(bucket.baseHeading, 30)}_${idxPad}`,
       scope:
         bucket.count === 1
           ? `Section ${idx + 1} of ${fileName}`
@@ -286,6 +442,43 @@ function groupFilesIntoClusters(
   files: CollectedFile[],
   maxClusters: number
 ): ClusterDraft[] {
+  // Small file set: 1 file per cluster, auto-splitting any oversized file when spare slots exist
+  if (files.length <= maxClusters) {
+    const spareSlots = maxClusters - files.length;
+    const oversized = files
+      .map((f, idx) => ({ idx, len: f.content.length }))
+      .filter((item) => item.len > 10000)
+      .sort((a, b) => b.len - a.len);
+
+    const extraAllocation = new Map<number, number>();
+    let remaining = spareSlots;
+    for (const item of oversized) {
+      if (remaining <= 0) break;
+      const share = Math.min(remaining, Math.max(1, Math.floor(item.len / 8000)));
+      extraAllocation.set(item.idx, share);
+      remaining -= share;
+    }
+
+    const drafts: ClusterDraft[] = [];
+    for (let idx = 0; idx < files.length; idx += 1) {
+      const file = files[idx];
+      const extra = extraAllocation.get(idx) ?? 0;
+      if (extra > 0) {
+        drafts.push(...splitSingleFileIntoClusters(file.relPath, file.content, extra + 1));
+        continue;
+      }
+      const idxPad = String(drafts.length + 1).padStart(2, '0');
+      drafts.push({
+        title: `${folderName}/${file.relPath}`,
+        project: deriveProjectCode(basename(file.relPath, extname(file.relPath)) || folderName),
+        sourceId: `${slugifyId(file.relPath, 30)}_${idxPad}`,
+        scope: `1 file (${file.relPath})`,
+        canonicalText: `=== FILE: ${file.relPath} ===\n${file.content}`,
+      });
+    }
+    return drafts;
+  }
+
   const byGroup = new Map<string, CollectedFile[]>();
   for (const file of files) {
     const parts = file.relPath.split('/');
@@ -297,9 +490,42 @@ function groupFilesIntoClusters(
 
   const rawGroups = Array.from(byGroup.entries()).sort((a, b) => a[0].localeCompare(b[0]));
 
-  // Coalesce groups if there are more top-level folders than maxClusters
+  // Flat folder fallback: distribute files across up to maxClusters balanced buckets instead of 1 giant 'root'
   const finalGroups: Array<{ label: string; files: CollectedFile[] }> = [];
-  if (rawGroups.length <= maxClusters) {
+  if (rawGroups.length === 1 && rawGroups[0][1].length > 1 && maxClusters > 1) {
+    const [baseLabel, flatFiles] = rawGroups[0];
+    const targetBuckets = Math.min(maxClusters, flatFiles.length);
+    const totalChars = flatFiles.reduce((acc, f) => acc + f.content.length, 0);
+    const targetBucketChars = Math.max(1, Math.ceil(totalChars / targetBuckets));
+
+    let curFiles: CollectedFile[] = [];
+    let curChars = 0;
+    for (let i = 0; i < flatFiles.length; i += 1) {
+      const f = flatFiles[i];
+      const remainingFiles = flatFiles.length - i;
+      const remainingBuckets = targetBuckets - finalGroups.length;
+      if (
+        curFiles.length > 0 &&
+        (curChars + f.content.length > targetBucketChars || remainingFiles === remainingBuckets - 1) &&
+        finalGroups.length < targetBuckets - 1
+      ) {
+        finalGroups.push({
+          label: `${baseLabel}-batch-${finalGroups.length + 1}`,
+          files: curFiles,
+        });
+        curFiles = [];
+        curChars = 0;
+      }
+      curFiles.push(f);
+      curChars += f.content.length;
+    }
+    if (curFiles.length > 0) {
+      finalGroups.push({
+        label: `${baseLabel}-batch-${finalGroups.length + 1}`,
+        files: curFiles,
+      });
+    }
+  } else if (rawGroups.length <= maxClusters) {
     for (const [label, groupFiles] of rawGroups) {
       finalGroups.push({ label, files: groupFiles });
     }
@@ -322,7 +548,7 @@ function groupFilesIntoClusters(
       .join('\n\n');
     return {
       title: `${folderName}/${group.label}`,
-      project: deriveProjectCode(group.label === 'root' ? folderName : group.label),
+      project: deriveProjectCode(group.label.startsWith('root') ? folderName : group.label),
       sourceId: `${slugifyId(group.label, 30)}_${idxPad}`,
       scope: `${group.files.length} file${group.files.length === 1 ? '' : 's'} under ${group.label}/`,
       canonicalText,
