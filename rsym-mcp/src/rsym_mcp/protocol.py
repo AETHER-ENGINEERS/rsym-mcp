@@ -115,6 +115,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "project": {"type": "string", "description": "Project label (default: folder or file name)."},
                 "evidence": {"type": "string", "enum": list(EVIDENCE_CLASSES), "default": "source"},
                 "prune": {"type": "boolean", "default": False, "description": "Delete records for files that no longer exist."},
+                "exclude": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Relative paths or globs to skip, e.g. ['books', 'out/*.json'].",
+                },
                 "brief_max_tokens": {"type": "integer", "minimum": 0, "maximum": 12000, "default": 1500},
             },
             "required": ["path"],
@@ -204,6 +209,7 @@ def dispatch_tool_call(engine: RsymEngine, tool_name: str, args: dict[str, Any])
                 project=str(args["project"]) if args.get("project") else None,
                 evidence=str(args.get("evidence") or "source"),
                 prune=bool(args.get("prune")),
+                exclude=_opt_str_list(args.get("exclude")),
                 storage=engine.primary_storage,
             )
         except (FileNotFoundError, ValueError) as exc:
