@@ -220,13 +220,3 @@ See [`SPEC.md`](./SPEC.md) for the storage contract, symbolic-card format, tool 
 MIT — see [`LICENSE`](./LICENSE).
 ```
 
-The README should also be changed in these places:
-
-- Remove or clearly mark old benchmark figures that differ from v0.2 measurements.
-- Remove claims that the project implements Tauri/Rust VOID.NET components unless they are actually part of a separate repository.
-- State that HTTP is implemented in addition to stdio.
-- State that there are five tools, not three.
-- Add a warning that PII handling is regex/pattern-based.
-- Add `npm run demo` and `npm run start:http` only if those scripts exist in `package.json`.
-
-My recommendation: replace the current README rather than patching it, because the present README describes v0.1 in some sections while v0.2 has changed the MCP interface and transport.
