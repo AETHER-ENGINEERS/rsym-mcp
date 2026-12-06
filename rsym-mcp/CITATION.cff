@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+title: "rsym-mcp: Hash-Verified Progressive-Disclosure MCP Memory Layer"
+message: "If you use rsym-mcp or its evaluation harnesses in research or benchmarks, please cite this repository."
+type: software
+version: "0.2.0"
+date-released: "2026-03-01"
+license: MIT
+repository-code: "https://github.com/OmnisMutus/rsym-mcp"
+authors:
+  - name: "OmnisMutus"
+keywords:
+  - model-context-protocol
+  - progressive-disclosure
+  - agent-memory
+  - token-reduction
+  - sqlite-fts5
+  - longmemeval
+  - locomo

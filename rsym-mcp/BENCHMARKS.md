@@ -1,0 +1,53 @@
+# Benchmarks & Reproducibility Methodology
+
+This document defines the exact protocols, baselines, assumptions, and failure modes behind every number published in `rsym-mcp`. All offline evaluations run on **Python 3.10+ standard library only** (`sqlite3` + FTS5) with zero hidden API calls or pre-crafted summaries.
+
+## 1. Reproducibility Principles
+
+1. **Raw-only ingestion**: Every evaluation ingests raw source documents/sessions through `RsymEngine.store()` without caller-supplied summary cards.
+2. **Tokenizer transparency**:
+   - By default (`dependencies = []`), token counts use the deterministic calibrated `bpe-heuristic` estimator.
+   - Install `pip install -e ".[tiktoken]"` to automatically switch every benchmark report to exact OpenAI `o200k_base` BPE counts (printed explicitly in the `Tokenizer:` header).
+3. **Conservative economics**: `benchmarks/economics.py` bills `rsym-mcp` at **100% uncached input rates** while granting full-context full provider prompt-caching discounts (`50%`–`90%`), and explicitly lists regimes where `rsym-mcp` loses.
+4. **No inflated dry-run claims**: `benchmarks/eval_llm.py --provider dry-run` and `benchmarks/public_benchmarks.py` (without `--input`) explicitly label themselves as offline CI simulations / schema-smoke fixtures. Real lab numbers should always be generated with live providers and official external dataset files.
+
+---
+
+## 2. Commands to Reproduce Every Evaluation
+
+```bash
+# 1. Core 4-corpus, 4-baseline evaluation (Codebase, Meeting Notes, Research Paper, Support History)
+python benchmarks/run_bench.py --out bench-4corpus.json
+
+# 2. Head-to-head memory-architecture comparison (verbatim constraints, staleness, provenance, tokens)
+python benchmarks/compare_memory.py --out bench-compare.json
+
+# 3. Prompt-caching economics, break-even curves & explicit failure modes
+python benchmarks/economics.py --out bench-economics.json
+
+# 4. Reproducible 20-turn Python repository session (includes live STALE_DRIFT + rsym_reindex)
+python demo/run_demo.py --json --out bench-demo20.json
+
+# 5. Public memory benchmark adapters (LongMemEval & LoCoMo)
+# Offline schema-smoke CI check:
+python benchmarks/public_benchmarks.py --suite all
+
+# Official external datasets (download from Hugging Face / GitHub first):
+python benchmarks/public_benchmarks.py --suite longmemeval --input /path/to/longmemeval_s.json --out lme-results.json
+python benchmarks/public_benchmarks.py --suite locomo      --input /path/to/locomo10.json      --out locomo-results.json
+
+# 6. Live LLM task & caveat-violation evaluation (read API keys from env vars only)
+python benchmarks/eval_llm.py --provider ollama    --model qwen2.5:7b          --out llm-ollama.json
+python benchmarks/eval_llm.py --provider anthropic --model claude-sonnet-4-20250514 --out llm-claude.json
+python benchmarks/eval_llm.py --provider openai    --model gpt-4o-mini         --out llm-openai.json
+python benchmarks/eval_llm.py --provider gemini    --model gemini-2.5-flash    --out llm-gemini.json
+```
+
+---
+
+## 3. Known Limitations & Honest Failure Modes
+
+- **Lexical vs. semantic recall**: Default zero-dependency retrieval uses SQLite FTS5 BM25 + exact `source_id`/`symbol_id` boosting. Pure synonym queries with zero lexical overlap can miss unless paired with query expansion or an optional embedding reranker.
+- **Tiny static corpora (`<= 1,500 tokens`)**: Under 90% static prompt caching, symbolic framing overhead (~310 tok/card) costs more than cached full-context. Use `auto_expand_if_under_tokens` or plain full-context for tiny immutable docs.
+- **High-expand loops (`>= 80–100%` expand rate)**: Line-by-line editing loops that invoke `rsym_expand` on nearly every turn incur extra round-trip latency and narrow the token advantage.
+- **Regex constraint extraction boundaries**: `DeterministicExtractor` catches explicit policy/guardrail lines (`CONSTRAINT:`, `SECURITY CONSTRAINT:`, `INVARIANT:`, `NEVER`, `MUST NOT`, etc.) without false positives on quantum `NOT`/`CNOT` prose, while subtle implicit constraints phrased without directive language benefit from `OllamaExtractor` or caller-supplied `constraints`.

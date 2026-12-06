@@ -1,0 +1,671 @@
+"""Core RsymEngine implementing the 5 progressive-disclosure memory operations & invariants."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from .dsl import (
+    estimate_bpe_tokens,
+    render_opaque_antipattern_block,
+    render_structured_symbolic_block,
+)
+from .extractors import DeterministicExtractor
+from .hashing import scrub_pii, sha256_hex, tokenize_index_terms
+from .types import (
+    CanonicalRecord,
+    ExtractedSummary,
+    ExtractorAdapter,
+    MemoryTier,
+    RsymContextRef,
+    RsymContextRequest,
+    RsymContextResult,
+    RsymExpandResult,
+    RsymReindexInput,
+    RsymReindexResult,
+    RsymStoreInput,
+    RsymStoreResult,
+    RsymUpdateCanonicalInput,
+    RsymUpdateCanonicalResult,
+    StorageAdapter,
+    StorageIntegrityReport,
+    SymbolicRecord,
+    ValidationReport,
+)
+
+SENSITIVE_DOMAINS = frozenset({"biometric", "keystroke", "pointer", "ephemeral"})
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def validate_symbolic_against_canonical(
+    symbolic: SymbolicRecord, canonical: CanonicalRecord
+) -> ValidationReport:
+    """Verify SHA-256 parity, exact verbatim constraint retention (post-PII-scrub), and provenance linkage."""
+    live_sha = sha256_hex(canonical.canonical_text)
+    digest_match = (
+        symbolic.verified_canonical_sha256 == canonical.sha256 and canonical.sha256 == live_sha
+    )
+
+    missing_constraints = [
+        c for c in canonical.constraints if scrub_pii(c)[0] not in symbolic.rendered_block
+    ]
+    constraints_preserved = len(missing_constraints) == 0
+
+    source_link_present = (
+        symbolic.source_id == canonical.source_id
+        and symbolic.canonical_id == canonical.id
+        and f"SOURCE: {canonical.source_id}" in symbolic.rendered_block
+    )
+
+    if not digest_match:
+        return ValidationReport(
+            valid=False,
+            status="STALE_DRIFT",
+            canonical_digest_match=False,
+            constraints_preserved=constraints_preserved,
+            missing_constraints=missing_constraints,
+            source_link_present=source_link_present,
+            notes="STALE_DRIFT: canonical SHA-256 changed since symbolic summary was derived; explicit rsym_reindex required.",
+        )
+
+    if not constraints_preserved:
+        return ValidationReport(
+            valid=False,
+            status="CONSTRAINT_LOSS",
+            canonical_digest_match=True,
+            constraints_preserved=False,
+            missing_constraints=missing_constraints,
+            source_link_present=source_link_present,
+            notes=f"CONSTRAINT_LOSS: missing verbatim constraint(s): {'; '.join(missing_constraints)}",
+        )
+
+    if not source_link_present:
+        return ValidationReport(
+            valid=False,
+            status="BROKEN_LINK",
+            canonical_digest_match=True,
+            constraints_preserved=True,
+            missing_constraints=[],
+            source_link_present=False,
+            notes="BROKEN_LINK: symbolic record lacks canonical source provenance pointer.",
+        )
+
+    return ValidationReport(
+        valid=True,
+        status="VERIFIED",
+        canonical_digest_match=True,
+        constraints_preserved=True,
+        missing_constraints=[],
+        source_link_present=True,
+        notes="Canonical SHA-256 verified; all constraints preserved verbatim and provenance intact.",
+    )
+
+
+class RsymEngine:
+    """Model-independent progressive-disclosure memory engine."""
+
+    def __init__(
+        self,
+        storage: StorageAdapter,
+        volatile_storage: StorageAdapter | None = None,
+        extractor: ExtractorAdapter | None = None,
+    ) -> None:
+        self._primary_storage = storage
+        self._volatile_storage = volatile_storage
+        self._extractor: ExtractorAdapter = extractor or DeterministicExtractor()
+
+    def store(self, inp: RsymStoreInput) -> RsymStoreResult:
+        """MCP tool `rsym_store`: PII-scrub, enforce durable/volatile boundary, auto-extract constraints & verify."""
+        title = inp.title.strip()
+        project = "_".join(inp.project.strip().upper().split())
+        source_id = inp.source_id.strip()
+        raw_canonical = inp.canonical_text.strip()
+        domain = (inp.domain.strip() or "general").lower()
+
+        if not title or not project or not source_id or len(raw_canonical) < 16:
+            return RsymStoreResult(
+                ok=False,
+                error="rsym_store requires title, project, source_id, and canonical_text (>= 16 chars).",
+            )
+
+        tier: MemoryTier = (
+            "volatile" if (inp.tier == "volatile" or domain in SENSITIVE_DOMAINS) else "durable"
+        )
+        target_store = self._resolve_store_for_tier(tier)
+        if target_store is None:
+            return RsymStoreResult(
+                ok=False,
+                error=(
+                    f'Persistence policy blocked write: record "{source_id}" requires tier="{tier}" '
+                    f'(domain="{domain}"), which is not permitted by storage adapter "{self._primary_storage.kind}". '
+                    "Configure a volatile_storage adapter for sensitive data."
+                ),
+            )
+
+        canonical_text, pii_count = scrub_pii(raw_canonical)
+        clean_title, title_pii = scrub_pii(title)
+        pii_count += title_pii
+
+        scrubbed_constraints: list[str] = []
+        for c in inp.constraints or []:
+            cl, n = scrub_pii(c.strip())
+            pii_count += n
+            if cl:
+                scrubbed_constraints.append(cl)
+
+        scrubbed_obs: list[str] | None = None
+        if inp.observations is not None:
+            scrubbed_obs = []
+            for o in inp.observations:
+                cl, n = scrub_pii(o.strip())
+                pii_count += n
+                if cl:
+                    scrubbed_obs.append(cl)
+
+        scrubbed_tasks: list[str] | None = None
+        if inp.open_tasks is not None:
+            scrubbed_tasks = []
+            for t in inp.open_tasks:
+                cl, n = scrub_pii(t.strip())
+                pii_count += n
+                if cl:
+                    scrubbed_tasks.append(cl)
+
+        metadata: dict[str, str] = {}
+        for k, v in (inp.metadata or {}).items():
+            ck = k.strip().upper()
+            cv, n = scrub_pii(v.strip())
+            pii_count += n
+            if ck and cv:
+                metadata[ck] = cv
+
+        existing_sym = target_store.find_symbolic_by_ref(source_id)
+        existing_can = (
+            target_store.get_canonical_by_id(existing_sym.canonical_id)
+            if existing_sym is not None
+            else None
+        )
+        now_iso = _utc_now_iso()
+        if existing_can is not None and existing_sym is not None and existing_can.source_id == source_id:
+            canonical_id = existing_can.id
+            symbol_id = existing_sym.symbol_id
+            created_at_iso = existing_can.created_at_iso
+        else:
+            seq = target_store.next_sequence()
+            seq_pad = f"{seq:02d}"
+            canonical_id = f"CAN_{project[:10]}_{seq_pad}"
+            symbol_id = f"SYM_{project[:10]}_{seq_pad}"
+            created_at_iso = now_iso
+
+        cleaned_input = RsymStoreInput(
+            title=clean_title,
+            project=project,
+            source_id=source_id,
+            domain=domain,
+            tier=tier,
+            canonical_text=canonical_text,
+            metadata=metadata,
+            observations=scrubbed_obs,
+            constraints=scrubbed_constraints,
+            open_tasks=scrubbed_tasks,
+        )
+        extracted = self._extractor.extract(cleaned_input, canonical_text)
+        digest = sha256_hex(canonical_text)
+
+        canonical = CanonicalRecord(
+            id=canonical_id,
+            source_id=source_id,
+            title=clean_title,
+            project=project,
+            domain=domain,
+            tier=tier,
+            created_at_iso=created_at_iso,
+            updated_at_iso=now_iso,
+            canonical_text=canonical_text,
+            metadata=metadata,
+            constraints=extracted.constraints,
+            open_tasks=extracted.open_tasks,
+            sha256=digest,
+        )
+        symbolic = self._build_symbolic_record(canonical, symbol_id, extracted)
+        validation = validate_symbolic_against_canonical(symbolic, canonical)
+        if not validation.valid:
+            return RsymStoreResult(
+                ok=False,
+                error=f"Extraction invariant check failed before persistence: {validation.notes}",
+            )
+
+        target_store.save_pair(canonical, symbolic)
+        return RsymStoreResult(
+            ok=True,
+            canonical=canonical,
+            symbolic=symbolic,
+            validation=validation,
+            pii_redactions=pii_count,
+            stored_in_tier=tier,
+        )
+
+    def update_canonical(self, inp: RsymUpdateCanonicalInput) -> RsymUpdateCanonicalResult:
+        """MCP tool `rsym_update_canonical`: mutate canonical text without touching symbolic card (marks STALE_DRIFT)."""
+        clean_ref = inp.ref_id.strip()
+        raw_text = inp.canonical_text.strip()
+        if not clean_ref or len(raw_text) < 16:
+            return RsymUpdateCanonicalResult(
+                ok=False,
+                requested_ref=inp.ref_id,
+                error="rsym_update_canonical requires ref_id and canonical_text (>= 16 chars).",
+            )
+
+        for store in self._get_active_stores():
+            sym = store.find_symbolic_by_ref(clean_ref)
+            if sym is None:
+                continue
+            can = store.get_canonical_by_id(sym.canonical_id)
+            if can is None:
+                return RsymUpdateCanonicalResult(
+                    ok=False,
+                    requested_ref=clean_ref,
+                    error=f'Canonical record "{sym.canonical_id}" missing for symbol "{sym.symbol_id}".',
+                )
+
+            cleaned_text, pii_count = scrub_pii(raw_text)
+            next_title = can.title
+            if inp.title:
+                next_title, tn = scrub_pii(inp.title.strip())
+                pii_count += tn
+
+            next_constraints = can.constraints
+            if inp.constraints is not None:
+                next_constraints = []
+                for c in inp.constraints:
+                    cl, n = scrub_pii(c.strip())
+                    pii_count += n
+                    if cl:
+                        next_constraints.append(cl)
+
+            next_tasks = can.open_tasks
+            if inp.open_tasks is not None:
+                next_tasks = []
+                for t in inp.open_tasks:
+                    cl, n = scrub_pii(t.strip())
+                    pii_count += n
+                    if cl:
+                        next_tasks.append(cl)
+
+            updated = CanonicalRecord(
+                id=can.id,
+                source_id=can.source_id,
+                title=next_title,
+                project=can.project,
+                domain=can.domain,
+                tier=can.tier,
+                created_at_iso=can.created_at_iso,
+                updated_at_iso=_utc_now_iso(),
+                canonical_text=cleaned_text,
+                metadata=can.metadata,
+                constraints=next_constraints,
+                open_tasks=next_tasks,
+                sha256=sha256_hex(cleaned_text),
+            )
+            store.update_canonical_record(updated)
+            validation = validate_symbolic_against_canonical(sym, updated)
+            return RsymUpdateCanonicalResult(
+                ok=True,
+                requested_ref=clean_ref,
+                canonical=updated,
+                symbolic=sym,
+                validation=validation,
+                pii_redactions=pii_count,
+                marked_stale=(validation.status == "STALE_DRIFT"),
+            )
+
+        return RsymUpdateCanonicalResult(
+            ok=False,
+            requested_ref=clean_ref,
+            error=f'Reference "{clean_ref}" not found in RSYM memory.',
+        )
+
+    def reindex(self, inp: RsymReindexInput) -> RsymReindexResult:
+        """MCP tool `rsym_reindex`: explicitly refresh symbolic card from canonical text & clear STALE_DRIFT."""
+        clean_ref = inp.ref_id.strip()
+        if not clean_ref:
+            return RsymReindexResult(
+                ok=False,
+                requested_ref=inp.ref_id,
+                error="Provide a symbol_id, canonical_id, or source_id to reindex.",
+            )
+
+        for store in self._get_active_stores():
+            sym = store.find_symbolic_by_ref(clean_ref)
+            if sym is None:
+                continue
+            can = store.get_canonical_by_id(sym.canonical_id)
+            if can is None:
+                return RsymReindexResult(
+                    ok=False,
+                    requested_ref=clean_ref,
+                    error=f'Canonical record "{sym.canonical_id}" missing for symbol "{sym.symbol_id}".',
+                )
+
+            prev_sha = sym.verified_canonical_sha256
+            live_sha = sha256_hex(can.canonical_text)
+            re_input = RsymStoreInput(
+                title=can.title,
+                project=can.project,
+                source_id=can.source_id,
+                domain=can.domain,
+                tier=can.tier,
+                canonical_text=can.canonical_text,
+                metadata=can.metadata,
+                observations=[scrub_pii(o.strip())[0] for o in inp.observations]
+                if inp.observations is not None
+                else None,
+                constraints=[
+                    scrub_pii(c.strip())[0]
+                    for c in (inp.constraints if inp.constraints is not None else can.constraints)
+                ],
+                open_tasks=[
+                    scrub_pii(t.strip())[0]
+                    for t in (inp.open_tasks if inp.open_tasks is not None else can.open_tasks)
+                ],
+            )
+            extracted = self._extractor.extract(re_input, can.canonical_text)
+            synced = CanonicalRecord(
+                id=can.id,
+                source_id=can.source_id,
+                title=can.title,
+                project=can.project,
+                domain=can.domain,
+                tier=can.tier,
+                created_at_iso=can.created_at_iso,
+                updated_at_iso=_utc_now_iso(),
+                canonical_text=can.canonical_text,
+                metadata=can.metadata,
+                constraints=extracted.constraints,
+                open_tasks=extracted.open_tasks,
+                sha256=live_sha,
+            )
+            refreshed = self._build_symbolic_record(synced, sym.symbol_id, extracted)
+            validation = validate_symbolic_against_canonical(refreshed, synced)
+            if not validation.valid:
+                return RsymReindexResult(
+                    ok=False,
+                    requested_ref=clean_ref,
+                    error=f"Reindex failed invariant verification: {validation.notes}",
+                )
+
+            store.save_pair(synced, refreshed)
+            return RsymReindexResult(
+                ok=True,
+                requested_ref=clean_ref,
+                canonical=synced,
+                symbolic=refreshed,
+                validation=validation,
+                previous_sha256=prev_sha,
+                new_sha256=live_sha,
+            )
+
+        return RsymReindexResult(
+            ok=False,
+            requested_ref=clean_ref,
+            error=f'Reference "{clean_ref}" not found in RSYM memory.',
+        )
+
+    def context(self, request: RsymContextRequest) -> RsymContextResult:
+        """MCP tool `rsym_context`: retrieve compact verified symbolic cards within max_tokens."""
+        query = request.query.strip()
+        max_tokens = max(60, request.max_tokens)
+        include_constraints = request.include_constraints
+        compression_style = request.compression_style
+        auto_expand_threshold = request.auto_expand_if_under_tokens
+
+        stores = self._get_active_stores()
+        all_canonical = [c for s in stores for c in s.list_canonical()]
+        can_by_id = {c.id: c for c in all_canonical}
+
+        ranked: list[tuple[SymbolicRecord, float]] = []
+        for s in stores:
+            ranked.extend(s.search_symbolic(query, 24))
+        ranked.sort(key=lambda pair: pair[1], reverse=True)
+
+        seen: set[str] = set()
+        scored: list[tuple[SymbolicRecord, float]] = []
+        for sym, score in ranked:
+            if sym.symbol_id in seen or sym.canonical_id not in can_by_id:
+                continue
+            seen.add(sym.symbol_id)
+            scored.append((sym, score))
+
+        selected_blocks: list[str] = []
+        symbol_refs: list[RsymContextRef] = []
+        running_tokens = 0
+        total_constraints = 0
+        preserved_constraints = 0
+        stale_drift_count = 0
+        auto_expanded_count = 0
+
+        for sym, score in scored:
+            can = can_by_id[sym.canonical_id]
+            validation = validate_symbolic_against_canonical(sym, can)
+            if validation.status == "STALE_DRIFT":
+                stale_drift_count += 1
+
+            drift_warning = (
+                "STALE_DRIFT detected — canonical record modified; call rsym_expand for authoritative text or rsym_reindex to refresh."
+                if validation.status == "STALE_DRIFT"
+                else None
+            )
+
+            can_tokens = estimate_bpe_tokens(can.canonical_text).tokens
+            should_auto_expand = (
+                auto_expand_threshold > 0
+                and len(scored) == 1
+                and compression_style == "structured"
+                and can_tokens <= auto_expand_threshold
+                and can_tokens + 40 <= max_tokens
+            )
+
+            if should_auto_expand:
+                block = "\n".join(
+                    [
+                        render_structured_symbolic_block(
+                            symbol_id=sym.symbol_id,
+                            header_fields=sym.header_fields,
+                            observations=sym.observations,
+                            constraints=sym.constraints,
+                            open_tasks=sym.open_tasks,
+                            source_id=sym.source_id,
+                            include_constraints=include_constraints,
+                            drift_warning=drift_warning,
+                        ),
+                        f"AUTO_EXPANDED_CANONICAL ({can.id}):",
+                        can.canonical_text,
+                    ]
+                )
+            elif compression_style == "opaque":
+                block = render_opaque_antipattern_block(sym)
+            else:
+                block = render_structured_symbolic_block(
+                    symbol_id=sym.symbol_id,
+                    header_fields=sym.header_fields,
+                    observations=sym.observations,
+                    constraints=sym.constraints,
+                    open_tasks=sym.open_tasks,
+                    source_id=sym.source_id,
+                    include_constraints=include_constraints,
+                    drift_warning=drift_warning,
+                )
+
+            block_tokens = estimate_bpe_tokens(block).tokens
+            if selected_blocks and running_tokens + block_tokens > max_tokens:
+                continue
+
+            if should_auto_expand:
+                auto_expanded_count += 1
+
+            selected_blocks.append(block)
+            symbol_refs.append(
+                RsymContextRef(
+                    symbol_id=sym.symbol_id,
+                    canonical_id=can.id,
+                    source_id=can.source_id,
+                    project=sym.project,
+                    tier=can.tier,
+                    score=score,
+                    auto_expanded=should_auto_expand,
+                    validation=validation,
+                )
+            )
+            running_tokens += block_tokens
+
+            for c in can.constraints:
+                total_constraints += 1
+                if c in block:
+                    preserved_constraints += 1
+
+        context_payload = (
+            "\n\n---\n\n".join(selected_blocks)
+            if selected_blocks
+            else f"# RSYM_CONTEXT_EMPTY\nQUERY: {query or '(empty)'}\nMATCHED: 0 records"
+        )
+        full_canonical_payload = (
+            "\n\n".join(f"=== CANONICAL {c.id} ({c.source_id}) ===\n{c.canonical_text}" for c in all_canonical)
+            if selected_blocks
+            else ""
+        )
+
+        canonical_tokens = estimate_bpe_tokens(full_canonical_payload)
+        symbolic_tokens = estimate_bpe_tokens(context_payload)
+        tokens_saved = max(0, canonical_tokens.tokens - symbolic_tokens.tokens)
+        reduction_pct = (
+            round((tokens_saved / canonical_tokens.tokens) * 100, 1)
+            if canonical_tokens.tokens > 0
+            else 0.0
+        )
+        constraint_retention_pct = (
+            round((preserved_constraints / total_constraints) * 100)
+            if total_constraints > 0
+            else 100
+        )
+
+        return RsymContextResult(
+            query=query,
+            matched_count=len(symbol_refs),
+            total_records=len(all_canonical),
+            symbol_refs=symbol_refs,
+            context_payload=context_payload,
+            canonical_tokens=canonical_tokens,
+            symbolic_tokens=symbolic_tokens,
+            tokens_saved=tokens_saved,
+            reduction_pct=reduction_pct,
+            constraint_retention_pct=constraint_retention_pct,
+            stale_drift_count=stale_drift_count,
+            auto_expanded_count=auto_expanded_count,
+        )
+
+    def expand(self, ref_id: str) -> RsymExpandResult:
+        """MCP tool `rsym_expand`: recover full verbatim canonical text + live SHA-256 verification."""
+        clean_ref = ref_id.strip()
+        if not clean_ref:
+            return RsymExpandResult(
+                ok=False,
+                requested_ref=ref_id,
+                error="Provide a symbol_id (e.g. SYM_ENOKI_01) or source_id.",
+            )
+
+        for store in self._get_active_stores():
+            sym = store.find_symbolic_by_ref(clean_ref)
+            if sym is None:
+                continue
+            can = store.get_canonical_by_id(sym.canonical_id)
+            if can is None:
+                return RsymExpandResult(
+                    ok=False,
+                    requested_ref=clean_ref,
+                    error=f'Canonical record "{sym.canonical_id}" missing for symbol "{sym.symbol_id}".',
+                )
+            validation = validate_symbolic_against_canonical(sym, can)
+            return RsymExpandResult(
+                ok=True,
+                requested_ref=clean_ref,
+                canonical=can,
+                symbolic=sym,
+                validation=validation,
+                expanded_tokens=estimate_bpe_tokens(can.canonical_text),
+            )
+
+        return RsymExpandResult(
+            ok=False,
+            requested_ref=clean_ref,
+            error=f'Reference "{clean_ref}" not found in RSYM memory.',
+        )
+
+    def check_integrity(self) -> list[StorageIntegrityReport]:
+        return [s.check_integrity() for s in self._get_active_stores()]
+
+    def purge_volatile_memory(self) -> None:
+        self._primary_storage.purge_volatile()
+        if self._volatile_storage is not None:
+            self._volatile_storage.purge_volatile()
+
+    def _build_symbolic_record(
+        self, canonical: CanonicalRecord, symbol_id: str, extracted: ExtractedSummary
+    ) -> SymbolicRecord:
+        header_fields = [{"key": "PROJECT", "value": canonical.project}] + [
+            {"key": k, "value": v} for k, v in canonical.metadata.items()
+        ]
+        rendered_block = render_structured_symbolic_block(
+            symbol_id=symbol_id,
+            header_fields=header_fields,
+            observations=extracted.observations,
+            constraints=extracted.constraints,
+            open_tasks=extracted.open_tasks,
+            source_id=canonical.source_id,
+            include_constraints=True,
+        )
+        index_terms = tokenize_index_terms(
+            " ".join(
+                [
+                    canonical.project,
+                    canonical.source_id,
+                    canonical.title,
+                    canonical.domain,
+                    *canonical.metadata.values(),
+                    *extracted.observations,
+                    *extracted.constraints,
+                    *extracted.open_tasks,
+                    canonical.canonical_text,
+                ]
+            )
+        )
+        return SymbolicRecord(
+            symbol_id=symbol_id,
+            canonical_id=canonical.id,
+            source_id=canonical.source_id,
+            project=canonical.project,
+            tier=canonical.tier,
+            header_fields=header_fields,
+            observations=extracted.observations,
+            constraints=extracted.constraints,
+            open_tasks=extracted.open_tasks,
+            rendered_block=rendered_block,
+            verified_canonical_sha256=canonical.sha256,
+            index_terms=index_terms,
+            derived_by=extracted.derived_by,
+        )
+
+    def _resolve_store_for_tier(self, tier: MemoryTier) -> StorageAdapter | None:
+        if tier == "volatile":
+            if self._volatile_storage is not None and self._volatile_storage.allows_volatile:
+                return self._volatile_storage
+            if self._primary_storage.allows_volatile:
+                return self._primary_storage
+            return None
+        return self._primary_storage if self._primary_storage.allows_durable else None
+
+    def _get_active_stores(self) -> list[StorageAdapter]:
+        if self._volatile_storage is not None and self._volatile_storage is not self._primary_storage:
+            return [self._primary_storage, self._volatile_storage]
+        return [self._primary_storage]
