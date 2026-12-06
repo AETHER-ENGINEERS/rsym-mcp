@@ -49,6 +49,13 @@ def main(argv: list[str] | None = None) -> int:
         help=f"Skip files larger than this (default: {DEFAULT_MAX_FILE_BYTES}).",
     )
     parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help="Skip a relative path or glob (repeatable), e.g. --exclude books --exclude 'out/*.json'.",
+    )
+    parser.add_argument(
         "--prune",
         action="store_true",
         help="Delete this project's records for files or sections that no longer exist.",
@@ -70,6 +77,7 @@ def main(argv: list[str] | None = None) -> int:
                 evidence=args.evidence,
                 max_section_chars=args.max_chars,
                 max_file_bytes=args.max_file_bytes,
+                exclude=args.exclude,
                 dry_run=args.dry_run,
                 prune=args.prune,
                 storage=storage,

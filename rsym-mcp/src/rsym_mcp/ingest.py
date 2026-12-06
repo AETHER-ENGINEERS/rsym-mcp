@@ -13,6 +13,7 @@ makes ingestion idempotent: unchanged files are skipped by comparing SHA-256 dig
 
 from __future__ import annotations
 
+import fnmatch
 import os
 import re
 from dataclasses import dataclass, field
@@ -101,7 +102,32 @@ def _looks_secret(base: str) -> bool:
     lower = base.lower()
     if lower.startswith(".env") and not lower.endswith((".example", ".sample", ".template")):
         return True
-    return lower in SECRET_FILES or os.path.splitext(lower)[1] in SECRET_EXTS
+    stem, ext = os.path.splitext(lower)
+    if lower in SECRET_FILES or ext in SECRET_EXTS:
+        return True
+    # Data files named like credentials (e.g. `unconscious_token.txt`); source code such as
+    # `tokenizer.py` or docs such as `password-policy.md` are still read.
+    return bool(_SECRET_NAME.search(stem)) and ext not in _CODE_OR_DOC_EXTS
+
+
+_SECRET_NAME = re.compile(r"(token|secret|passw(or)?d|credential|api[_-]?key|private[_-]?key)")
+_CODE_OR_DOC_EXTS = frozenset(
+    {".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rs", ".go", ".java", ".kt", ".c", ".cpp",
+     ".h", ".hpp", ".cs", ".rb", ".php", ".swift", ".md", ".rst", ".html", ".css", ".sql"}
+)
+
+
+def matches_exclude(rel_path: str, patterns: tuple[str, ...]) -> bool:
+    """`books`, `books/` and `books/**` exclude a folder; globs like `*.log` or `out/*.json` match paths."""
+    for pat in patterns:
+        p = pat.strip().replace("\\", "/").rstrip("/")
+        if p.endswith("/**"):
+            p = p[:-3]
+        if not p:
+            continue
+        if rel_path == p or rel_path.startswith(p + "/") or fnmatch.fnmatch(rel_path, p):
+            return True
+    return False
 
 
 def skip_reason(rel_path: str, size_bytes: int, max_file_bytes: int) -> str | None:
@@ -134,12 +160,17 @@ def looks_binary(raw: bytes) -> bool:
     return ctrl / len(sample) > 0.12
 
 
-def collect_files(target: Path, max_file_bytes: int) -> tuple[list[tuple[str, str]], list[str]]:
+def collect_files(
+    target: Path, max_file_bytes: int, exclude: tuple[str, ...] = ()
+) -> tuple[list[tuple[str, str]], list[str]]:
     """Return ([(relative_posix_path, text)], [skip notes]) for a file or directory."""
     files: list[tuple[str, str]] = []
     skipped: list[str] = []
 
     def consider(path: Path, rel: str) -> None:
+        if exclude and matches_exclude(rel, exclude):
+            skipped.append(f"{rel}: excluded")
+            return
         try:
             size = path.stat().st_size
         except OSError as exc:
@@ -170,9 +201,11 @@ def collect_files(target: Path, max_file_bytes: int) -> tuple[list[tuple[str, st
     for root, dirs, names in os.walk(target):
         kept = []
         for d in sorted(dirs):
+            rel_dir = (Path(root) / d).relative_to(target).as_posix()
             if d in SKIP_DIRS:
-                rel_dir = (Path(root) / d).relative_to(target).as_posix()
                 skipped.append(f"{rel_dir}/: ignored directory ({d})")
+            elif exclude and matches_exclude(rel_dir, exclude):
+                skipped.append(f"{rel_dir}/: excluded")
             else:
                 kept.append(d)
         dirs[:] = kept
@@ -362,6 +395,7 @@ def ingest_path(
     evidence: str = "source",
     max_section_chars: int = DEFAULT_MAX_SECTION_CHARS,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    exclude: list[str] | tuple[str, ...] | None = None,
     dry_run: bool = False,
     prune: bool = False,
     storage: StorageAdapter | None = None,
@@ -387,7 +421,7 @@ def ingest_path(
     prefix = f"{key.lower()}:"
 
     report = IngestReport(root=str(root), project=key, evidence=evidence, dry_run=dry_run)
-    files, report.skipped = collect_files(root, max_file_bytes)
+    files, report.skipped = collect_files(root, max_file_bytes, tuple(exclude or ()))
     report.files_ingested = len(files)
     seen: set[str] = set()
 

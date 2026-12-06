@@ -304,3 +304,28 @@ class TestBriefTools(unittest.TestCase):
         parts = plan_parts(LONG_DOC, "long.md", 1500)
         self.assertGreater(len(parts), 1)
         self.assertTrue(all(p.section.startswith("Section") for p in parts))
+
+
+class TestExcludeAndSecretNames(unittest.TestCase):
+    def test_secret_named_data_files_skipped_but_code_kept(self) -> None:
+        from rsym_mcp.ingest import skip_reason
+
+        self.assertEqual(skip_reason("out/unconscious_token.txt", 10, 10**6), "may contain secrets")
+        self.assertEqual(skip_reason("cfg/api_key.json", 10, 10**6), "may contain secrets")
+        self.assertIsNone(skip_reason("src/tokenizer.py", 10, 10**6))
+        self.assertIsNone(skip_reason("docs/password-policy.md", 10, 10**6))
+
+    def test_exclude_patterns(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rsym-excl-") as tmp:
+            root = Path(tmp) / "proj"
+            _write(root, "books/a.md", "A long enough book text for ingest.")
+            _write(root, "private/notes.md", "Private notes that must not be ingested.")
+            _write(root, "out/run.json", '{"result": "generated output file"}')
+            _write(root, "src/main.py", "print('the main program entry point')")
+            storage = SqliteStorageAdapter(str(Path(tmp) / "m.sqlite"))
+            try:
+                rep = ingest_path(RsymEngine(storage=storage), root, exclude=["books", "private/", "out/*.json"], storage=storage)
+                self.assertEqual([r.rel_path for r in rep.records], ["src/main.py"])
+                self.assertEqual(sum("excluded" in s for s in rep.skipped), 3)
+            finally:
+                storage.close()
