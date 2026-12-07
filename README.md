@@ -218,5 +218,7 @@ See [`SPEC.md`](./SPEC.md) for the storage contract, symbolic-card format, tool 
 ## License
 
 MIT — see [`LICENSE`](./LICENSE).
+
+AETHER-ENGINEERS have an additional permission to use the Software without the notice requirement — see [`LICENSE-EXCEPTION`](./LICENSE-EXCEPTION).
 ```
 
