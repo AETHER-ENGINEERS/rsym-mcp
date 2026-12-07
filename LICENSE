@@ -1,4 +1,4 @@
-This fork of rsym-mcp (original by Omnis Mutus, https://github.com/OmnisMutus/rsym-mcp) is licensed to AETHER-ENGINEERS under the AETHER-ENGINEERS license below, by the additional permission in LICENSE-EXCEPTION. That permission covers code whose copyright is held by Omnis Mutus; any part with another author keeps its original MIT license (see rsym-mcp/LICENSE). Text below is the AETHER-ENGINEERS license, unchanged, from https://github.com/AETHER-ENGINEERS/AETHER-ENGINEERS/blob/main/LICENSE
+This fork of rsym-mcp (original by Omnis Mutus, https://github.com/OmnisMutus/rsym-mcp) is licensed to AETHER-ENGINEERS under the AETHER-ENGINEERS license below, by the additional permission in LICENSE-EXCEPTION. Omnis Mutus wrote all of rsym-mcp, the Python port in rsym-mcp/ included, so that permission covers the whole repository. Text below is the AETHER-ENGINEERS license, unchanged, from https://github.com/AETHER-ENGINEERS/AETHER-ENGINEERS/blob/main/LICENSE
 
 ---
 
