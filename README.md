@@ -217,8 +217,8 @@ See [`SPEC.md`](./SPEC.md) for the storage contract, symbolic-card format, tool 
 
 ## License
 
-This fork is under the AETHER-ENGINEERS license — see [`LICENSE`](./LICENSE). It rests on the additional permission Omnis Mutus granted AETHER-ENGINEERS in [`LICENSE-EXCEPTION`](./LICENSE-EXCEPTION).
+This fork, the Python port in [`rsym-mcp/`](./rsym-mcp/) included, is under the AETHER-ENGINEERS license — see [`LICENSE`](./LICENSE). It rests on the additional permission Omnis Mutus granted AETHER-ENGINEERS in [`LICENSE-EXCEPTION`](./LICENSE-EXCEPTION).
 
-The original [`rsym-mcp`](https://github.com/OmnisMutus/rsym-mcp) by Omnis Mutus is MIT-licensed. The Python port keeps its own MIT notice in [`rsym-mcp/LICENSE`](./rsym-mcp/LICENSE), since it names other contributors too.
+The original [`rsym-mcp`](https://github.com/OmnisMutus/rsym-mcp) is by Omnis Mutus, who wrote all of it.
 ```
 

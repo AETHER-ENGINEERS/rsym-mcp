@@ -216,4 +216,4 @@ Verifies all 11 test suites: durable SQLite persistence & volatile biometric iso
 - Protocol & storage contract: [`SPEC.md`](./SPEC.md)
 - Benchmark methodology & reproducibility: [`BENCHMARKS.md`](./BENCHMARKS.md)
 - Academic / lab citation metadata: [`CITATION.cff`](./CITATION.cff)
-- License: [MIT License](./LICENSE)
+- License: [AETHER-ENGINEERS License](./LICENSE), by the permission in [`LICENSE-EXCEPTION`](../LICENSE-EXCEPTION)
