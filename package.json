@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Model-independent progressive-disclosure MCP memory layer (rsym_context -> rsym_expand -> rsym_store) with canonical/symbolic separation, verbatim constraint retention, SHA-256 drift detection, and durable vs. volatile-RAM storage tiers.",
   "type": "module",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "engines": {
     "node": ">=22.5.0"
   },
